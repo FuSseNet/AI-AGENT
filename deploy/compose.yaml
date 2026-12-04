@@ -1,0 +1,93 @@
+name: assistant-lab
+
+services:
+  postgres:
+    # Released pgvector version and PostgreSQL major, never a floating latest tag.
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    restart: "no"
+    environment:
+      POSTGRES_USER: lab_admin
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run bootstrap_lab.py prepare first}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      LITELLM_DB_NAME: litellm
+      LITELLM_DB_USER: litellm
+      LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD:?Missing gateway database password}
+      ASSISTANT_DB_NAME: assistant
+      ASSISTANT_DB_USER: assistant
+      ASSISTANT_DB_PASSWORD: ${ASSISTANT_DB_PASSWORD:?Missing application database password}
+    ports:
+      - "127.0.0.1:${ASSISTANT_POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U lab_admin -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  gateway:
+    # Exact upstream release: https://github.com/BerriAI/litellm/releases/tag/v1.112.1
+    image: ghcr.io/berriai/litellm:v1.112.1
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: [--config, /opt/lab/litellm.config.json, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
+    environment:
+      DATABASE_URL: ${LITELLM_DATABASE_URL:?Missing gateway database URL}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Missing gateway management key}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?Missing stable encryption salt}
+      LITELLM_UPSTREAM_CHAT_MODEL: ${LITELLM_UPSTREAM_CHAT_MODEL:?Missing backend model ID}
+      UNSLOTH_MODEL: ${UNSLOTH_MODEL:?Missing backend model ID}
+      UNSLOTH_API_BASE: ${UNSLOTH_API_BASE:?Missing container-to-backend address}
+      UNSLOTH_API_KEY: ${UNSLOTH_API_KEY:-local-not-secret}
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_UPSTREAM_MODEL: ${EMBEDDING_UPSTREAM_MODEL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-local-not-secret}
+      LITELLM_LOG: ERROR
+      LITELLM_TELEMETRY: "False"
+      DO_NOT_TRACK: "1"
+      STORE_MODEL_IN_DB: "False"
+    ports:
+      - "127.0.0.1:${ASSISTANT_GATEWAY_PORT:-4000}:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./litellm.config.json:/opt/lab/litellm.config.json:ro
+      - ./diagnose_upstream.py:/opt/lab/diagnose_upstream.py:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; r=urllib.request.Request('http://127.0.0.1:4000/health/readiness', headers={'Authorization':'Bearer '+os.environ['LITELLM_MASTER_KEY']}); urllib.request.urlopen(r, timeout=5).close()"
+      interval: 10s
+      timeout: 7s
+      retries: 24
+      start_period: 90s
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  postgres-data:

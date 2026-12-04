@@ -20,7 +20,7 @@ class WorkflowCliTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.env = self.root / "test.settings"
         self.env.write_text(
-            "ASSISTANT_BASE_URL=http://localhost:8000/v1\n"
+            "ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\n"
             "ASSISTANT_MODEL=workflow-test\nASSISTANT_READ_BUDGET=1\n",
             encoding="utf-8",
         )

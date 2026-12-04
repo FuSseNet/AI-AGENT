@@ -1,0 +1,155 @@
+"""Persistence boundaries; real PostgreSQL tests require an explicit test DSN."""
+
+from contextlib import contextmanager
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from assistant_lab.storage import PostgresStore, StorageError, StorageUnavailable
+
+
+class StorageBoundaryTests(unittest.TestCase):
+    def test_driver_error_cannot_disclose_connection_string(self):
+        secret = "postgresql://owner:DO_NOT_DISCLOSE@localhost/app"
+        driver = SimpleNamespace(connect=Mock(side_effect=RuntimeError(secret)))
+        with patch.dict("sys.modules", {"psycopg": driver, "psycopg.rows": SimpleNamespace(dict_row=object())}):
+            with self.assertRaises(StorageUnavailable) as caught:
+                with PostgresStore(secret).connection():
+                    pass
+        self.assertNotIn("DO_NOT_DISCLOSE", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_invalid_messages_are_rejected_before_connection(self):
+        store = PostgresStore("postgresql://unused")
+        store.connection = Mock(side_effect=AssertionError("No database call expected"))
+        conversation_id = str(uuid4())
+        cases = [("system", "New authority", {}), ("developer", "rules", {}),
+                 ("user", None, {}), ("user", "x" * 65_537, {}),
+                 ("tool", "ok", {}), ("user", "ok", {"tool_call_id": "x"}),
+                 ("assistant", None, {"tool_calls": "wrong"}),
+                 ("user", "x\x00y", {})]
+        for role, content, options in cases:
+            with self.subTest(role=role, options=options):
+                with self.assertRaises(StorageError):
+                    store.append_message("owner", conversation_id, role, content, **options)
+        store.connection.assert_not_called()
+
+    def test_invalid_task_metadata_cannot_open_connection(self):
+        store = PostgresStore("postgresql://unused")
+        store.connection = Mock(side_effect=AssertionError())
+        for metadata in (["not-object"], {"value": float("nan")}, {"value": object()}):
+            with self.subTest(metadata=type(metadata).__name__):
+                with self.assertRaises(StorageError):
+                    store.submit_task("owner", str(uuid4()), "goal", metadata)
+        store.connection.assert_not_called()
+
+    def test_usage_has_only_approved_metadata_and_preserves_unknown(self):
+        store = PostgresStore("postgresql://unused")
+        connection = Mock()
+
+        @contextmanager
+        def capture():
+            yield connection
+
+        store.connection = capture
+        store.record_usage("owner", str(uuid4()), str(uuid4()), {
+            "model": "local", "input_tokens": None, "output_tokens": 9,
+            "messages": "PRIVATE", "api_key": "SECRET", "duration_ms": 4.5,
+        })
+        import json
+        record = json.loads(connection.execute.call_args.args[1][-1])
+        self.assertEqual(record, {"model": "local", "input_tokens": None,
+                                  "output_tokens": 9, "duration_ms": 4.5})
+        self.assertNotIn("total_tokens", record)
+
+    def test_usage_rejects_negative_boolean_and_nonfinite_values(self):
+        store = PostgresStore("postgresql://unused")
+        store.connection = Mock(side_effect=AssertionError())
+        for record in ({"input_tokens": True}, {"output_tokens": -1},
+                       {"total_tokens": 2.5}, {"duration_ms": float("inf")}):
+            with self.assertRaises(StorageError):
+                store.record_usage("owner", str(uuid4()), str(uuid4()), record)
+        store.connection.assert_not_called()
+
+
+@unittest.skipUnless(os.environ.get("ASSISTANT_TEST_DATABASE_URL"),
+                     "Set ASSISTANT_TEST_DATABASE_URL for a disposable PostgreSQL + pgvector database")
+class PostgresIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        self.store.initialize_schema()
+        self.owner = "test-" + str(uuid4())
+
+    def tearDown(self):
+        with self.store.connection() as conn:
+            for table in ("operations", "model_usage", "messages", "runs", "tasks", "conversations", "memories"):
+                # Identifiers here are literal constants, never user input.
+                conn.execute(f"DELETE FROM assistant_lab.{table} WHERE owner_id=%s", (self.owner,))
+
+    def test_history_survives_new_store_and_owner_isolation(self):
+        conversation = self.store.create_conversation(self.owner)
+        self.store.append_message(self.owner, conversation.id, "user", "Первый вопрос")
+        self.store.append_message(self.owner, conversation.id, "assistant", "Ответ")
+        other = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        self.assertEqual(other.history(self.owner, conversation.id), [
+            {"role": "user", "content": "Первый вопрос"}, {"role": "assistant", "content": "Ответ"}])
+        with self.assertRaises(StorageError):
+            other.history("other-owner", conversation.id)
+
+    def test_queue_serializes_conversation_and_records_run_operation_and_usage(self):
+        conversation = self.store.create_conversation(self.owner)
+        first = self.store.submit_task(self.owner, conversation.id, "First")
+        second = self.store.submit_task(self.owner, conversation.id, "Second")
+        self.assertEqual(self.store.history(self.owner, conversation.id), [])
+        task = self.store.claim_task(self.owner)
+        self.assertEqual(task.id, first.id)
+        self.assertEqual(task.status, "running")
+        self.assertIsNotNone(task.run_id)
+        self.assertIsNone(self.store.claim_task(self.owner))
+        operation = self.store.begin_operation(self.owner, task.id, task.run_id, "read_file", {"path": "README.md"})
+        self.store.finish_operation(self.owner, operation, "completed", {"ok": True})
+        with self.assertRaises(StorageError):
+            self.store.finish_operation(self.owner, operation, "completed", {"ok": True})
+        self.store.record_usage(self.owner, task.id, task.run_id, {"model": "test", "input_tokens": None})
+        self.assertIsNone(self.store.usage(self.owner, task.id)[0]["input_tokens"])
+        done = self.store.finish_task(self.owner, task.id, "completed", {"text": "Done"},
+                                      expected_run_id=task.run_id, assistant_text="Done")
+        self.assertEqual(done.status, "completed")
+        self.assertEqual(self.store.claim_task(self.owner).id, second.id)
+        with self.assertRaises(StorageError):
+            self.store.finish_task(self.owner, task.id, "completed")
+
+    def test_skip_locked_can_choose_another_conversation(self):
+        first = self.store.create_conversation(self.owner)
+        second = self.store.create_conversation(self.owner)
+        self.store.submit_task(self.owner, first.id, "Locked")
+        free = self.store.submit_task(self.owner, second.id, "Available")
+        with self.store.connection() as lock:
+            lock.execute("SELECT id FROM assistant_lab.conversations WHERE id=%s::uuid FOR UPDATE", (first.id,))
+            self.assertEqual(self.store.claim_task(self.owner).id, free.id)
+
+    def test_cancel_queue_and_dashboard_preserve_owner_scope_and_unknown_usage(self):
+        conversation = self.store.create_conversation(self.owner)
+        canceled = self.store.submit_task(self.owner, conversation.id, "Cancel me")
+        with self.assertRaises(StorageError):
+            self.store.cancel_queued("another-owner", canceled.id)
+        self.assertEqual(self.store.cancel_queued(self.owner, canceled.id).status, "canceled")
+        queued = self.store.submit_task(self.owner, conversation.id, "Run me")
+        task = self.store.claim_task(self.owner)
+        self.assertEqual(task.id, queued.id)
+        with self.assertRaises(StorageError):
+            self.store.cancel_queued(self.owner, task.id)
+        self.store.record_usage(self.owner, task.id, task.run_id,
+                                {"total_tokens": None, "reserved_tokens": 321, "usage_known": False})
+        rows = self.store.dashboard(self.owner)
+        active = next(r for r in rows if r["id"] == task.id)
+        self.assertEqual(active["unknown_requests"], 1)
+        self.assertEqual(active["unknown_reserve"], 321)
+        self.assertEqual(active["measured_tokens"], 0)
+        self.assertEqual(self.store.dashboard("another-owner"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

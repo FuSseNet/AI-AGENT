@@ -15,6 +15,8 @@ _METADATA_FIELDS = frozenset(
     {
         "status", "step", "steps", "tool", "tool_name", "tool_calls", "ok",
         "bytes", "count", "input_bytes", "output_bytes", "duration_ms", "metadata", "skill", "stage",
+        "task_id", "run_id", "request_id", "model", "purpose", "input_tokens", "output_tokens",
+        "total_tokens", "reserved_tokens", "usage_known", "trace_id", "span_id",
     }
 )
 _EVENT_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")

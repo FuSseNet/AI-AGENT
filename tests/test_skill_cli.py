@@ -28,7 +28,7 @@ class SkillCliTests(unittest.TestCase):
         (self.project / "old.md").write_bytes(b"Store tasks in JSON.\n")
         (self.project / "new.md").write_bytes(b"Store tasks in SQLite.\nExport CSV.\n")
         self.env = self.root / ".env"
-        self.env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n",
+        self.env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\nASSISTANT_MODEL=test\n",
                             encoding="utf-8")
 
     def run_script(self, arguments, responses):

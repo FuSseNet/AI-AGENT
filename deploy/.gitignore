@@ -1,0 +1,4 @@
+.env
+assistant.env
+litellm.config.json
+*.tmp

@@ -14,7 +14,9 @@ from uuid import uuid4
 from .agent import AgentRunner
 from .config import ConfigError, load_env, positive_int
 from .events import EventLog
-from .providers import DemoModel, LocalChatModel, ModelError
+from .providers import DemoModel, ModelError
+from .gateway import GatewayClient, TaskBudget, PurposeChatModel
+from .context import ContextManager
 from .planner import ModelPlanner, PlanningError
 from .skills import SkillError, SkillRegistry
 from .skill_tools import SkillToolSet
@@ -56,8 +58,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--project", type=Path, action="append",
                         help="Разрешённая папка; для --auto-plan и --compare-projects можно повторять")
     result.add_argument("--source", default="README.md", help="Исходный файл для стандартного поручения")
-    result.add_argument("--env-file", type=Path, default=ROOT / ".env", help="Файл настроек")
-    result.add_argument("--base-url", help="Локальный адрес API, включая /v1")
+    result.add_argument("--env-file", type=Path, help="Файл настроек (по умолчанию deploy/assistant.env)")
+    result.add_argument("--base-url", help="Локальный адрес LLM-шлюза, включая /v1")
     result.add_argument("--model", help="Точное имя модели из локального API")
     result.add_argument("--max-steps", help="Максимум запросов к модели на этап (по умолчанию 8)")
     result.add_argument("--max-tool-calls", help="Максимум вызовов инструментов на этап (по умолчанию 8)")
@@ -86,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.auto_plan:
             projects = list(validate_project_roots(projects))
         skill_mode = bool(args.task or args.skill or args.describe_project)
-        config = load_env(args.env_file)
+        default_env = ROOT / "deploy" / "assistant.env"
+        config = load_env(args.env_file or (default_env if default_env.is_file() else ROOT / ".env"))
         secret = config.get("ASSISTANT_API_KEY", "")
         if any(char in secret for char in "\r\n"):
             raise ConfigError("ASSISTANT_API_KEY не должен содержать переносы строк.")
@@ -100,31 +103,36 @@ def main(argv: list[str] | None = None) -> int:
             model = DemoModel(args.source)
             print("ДЕМО: сценарная имитация. Нейросеть и сеть не используются.")
         else:
-            base_url = args.base_url or config.get("ASSISTANT_BASE_URL", "")
+            base_url = args.base_url or config.get("ASSISTANT_GATEWAY_URL", "")
             model_name = args.model or config.get("ASSISTANT_MODEL", "")
             if not base_url:
-                raise ConfigError("Не задан ASSISTANT_BASE_URL. "
-                                  "Скопируйте .env.example в .env и укажите адрес API из Unsloth. "
+                raise ConfigError("Не задан ASSISTANT_GATEWAY_URL. "
+                                  "Подготовьте deploy/assistant.env через scripts/bootstrap_lab.py. "
+                                  "Старый ASSISTANT_BASE_URL используется только при настройке backend. "
                                   "Для запуска без модели используйте --demo.")
             if not model_name and not args.check:
                 raise ConfigError("Не задан ASSISTANT_MODEL. "
                                   "Узнайте имя модели командой python -m assistant_lab --check.")
             timeout = positive_int(args.timeout or config.get("ASSISTANT_TIMEOUT", "60"),
                                    "timeout", 600)
-            max_tokens = positive_int(config.get("ASSISTANT_MAX_TOKENS", "2048"),
+            max_tokens = positive_int(config.get("ASSISTANT_MAX_TOKENS", "1024"),
                                       "max_tokens", 16_384)
-            model = LocalChatModel(base_url, model_name, secret, timeout, max_tokens)
+            budget = TaskBudget(
+                positive_int(config.get("ASSISTANT_TASK_MAX_REQUESTS", "50"), "task_max_requests", 1000),
+                positive_int(config.get("ASSISTANT_TASK_MAX_TOKENS", "1000000"), "task_max_tokens", 100000000),
+                positive_int(config.get("ASSISTANT_TASK_TIMEOUT", "1800"), "task_timeout", 86400))
+            model = GatewayClient(base_url, model_name, secret, timeout, max_tokens, budget=budget)
             if args.check:
                 models = model.list_models()
                 if not models:
-                    print("API доступен, но список моделей пуст. Загрузите модель в Unsloth.")
+                    print("Шлюз доступен, но список моделей пуст. Проверьте конфигурацию маршрутов.")
                     return 1
                 print("API доступен. Имена моделей для ASSISTANT_MODEL:")
                 for name in models:
                     print("  " + name)
                 print("Поддержку инструментов проверяет запуск стандартного поручения.")
                 return 0
-            print("Режим: настоящая локальная модель через API.")
+            print("Режим: модель через единый LLM-шлюз.")
 
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
         report_dir = ROOT / "workspace" / "reports" / run_id
@@ -134,6 +142,14 @@ def main(argv: list[str] | None = None) -> int:
         report_path = report_dir / "report.md"
         log_path = logs_dir / f"{run_id}.jsonl"
         log = EventLog(log_path, secrets=[secret] if secret else [])
+        if isinstance(model, GatewayClient):
+            model.task_id = run_id
+            model.recorder = lambda record: log.emit("gateway_request", **record)
+        context = (ContextManager(model,
+                                  context_tokens=positive_int(config.get("ASSISTANT_CONTEXT_TOKENS", "8192"),
+                                                              "context_tokens", 1000000),
+                                  reply_tokens=model.max_tokens)
+                   if isinstance(model, GatewayClient) else None)
         planning_requests = 0
         registry = None
         if args.auto_plan:
@@ -141,7 +157,8 @@ def main(argv: list[str] | None = None) -> int:
             print("Планирование той же локальной моделью. Разрешённые папки:")
             for index, project in enumerate(projects, 1):
                 print(f"  project-{index}: {project}")
-            proposed = ModelPlanner(model, registry, log).plan(args.task, projects)
+            planning_model = PurposeChatModel(model, "planning", context) if isinstance(model, GatewayClient) else model
+            proposed = ModelPlanner(planning_model, registry, log).plan(args.task, projects)
             planning_requests = proposed.requests
             print(f"Запросов к модели на планирование: {planning_requests}.")
             if proposed.status != "ready":
@@ -174,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {step.step_id}: {step.project_dir}")
             outcome = WorkflowRunner(model, registry or SkillRegistry(), log, report_dir, max_steps=max_steps,
                                      max_tool_calls=max_calls, read_budget=read_budget,
-                                     on_event=print).run(plan)
+                                     on_event=print, context_manager=context).run(plan)
             print("\n" + outcome.final_text)
             print(f"Всего запросов к модели: {outcome.steps + planning_requests}; "
                   f"вызовов инструментов: {outcome.tool_calls}.")
@@ -215,7 +232,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Если файл недоступен, сообщи об ошибке и не выдумывай содержимое.")
         runner = AgentRunner(model, tools, log, max_steps=max_steps,
                              max_tool_calls=max_calls, on_event=print,
-                             system_prompt=skill_tools.system_prompt if skill_tools else None)
+                             system_prompt=skill_tools.system_prompt if skill_tools else None,
+                             context_manager=context)
         result = runner.run(task)
         print("\n" + result.final_text)
         print(f"Запросов к модели: {result.steps}; вызовов инструментов: {result.tool_calls}.")

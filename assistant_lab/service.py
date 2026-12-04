@@ -1,0 +1,81 @@
+"""One backend for channels: durable conversations and a transactional task queue.
+
+tick is an explicit single-worker operation, not a background daemon. Process
+crashes leave a visible running attempt for operator reconciliation; uncertain
+external effects are never retried automatically.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from .storage import Conversation, PostgresStore, StorageError, Task, _json, checked_text
+
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    status: str
+    text: str
+    error_code: str | None = None
+    result: dict | None = None
+
+
+class AssistantService:
+    def __init__(self, store: PostgresStore):
+        self.store = store
+
+    def new_conversation(self, owner_id: str) -> Conversation:
+        return self.store.create_conversation(owner_id)
+
+    def resume_conversation(self, owner_id: str, conversation_id: str) -> Conversation:
+        return self.store.get_conversation(owner_id, conversation_id)
+
+    def history(self, owner_id: str, conversation_id: str) -> list[dict]:
+        return self.store.history(owner_id, conversation_id)
+
+    def submit(self, owner_id: str, conversation_id: str, goal: str,
+               metadata: dict | None = None) -> Task:
+        return self.store.submit_task(owner_id, conversation_id, goal, metadata)
+
+    def list_tasks(self, owner_id: str, limit: int = 20) -> list[Task]:
+        return self.store.list_tasks(owner_id, limit)
+
+    def tick(self, executor: Callable[[Task, list[dict]], str | ExecutionOutcome],
+             owner_id: str | None = None) -> Task | None:
+        task = self.store.claim_task(owner_id)
+        if task is None:
+            return None
+        try:
+            # The executor adds the new user goal to its own model context.
+            # Persist it here, but supply only the preceding dialog to avoid a
+            # duplicate and to keep still-queued goals out of the conversation.
+            history = self.store.history(task.owner_id, task.conversation_id)
+            self.store.append_message(task.owner_id, task.conversation_id, "user", task.goal)
+            output = executor(task, history)
+            if isinstance(output, str):
+                output = ExecutionOutcome("completed", output)
+            if not isinstance(output, ExecutionOutcome) or output.status not in {
+                "completed", "failed", "waiting_input", "waiting_approval", "canceled", "interrupted"
+            }:
+                raise StorageError("Исполнитель вернул недопустимый результат.")
+            checked_text(output.text, "Ответ исполнителя")
+            if output.result is not None:
+                if not isinstance(output.result, dict):
+                    raise StorageError("Результат исполнителя должен быть JSON-объектом.")
+                _json(output.result)
+            if output.error_code is not None:
+                checked_text(output.error_code, "Код ошибки", 128)
+        except KeyboardInterrupt:
+            self.store.finish_task(task.owner_id, task.id, "interrupted", error_code="worker_interrupted",
+                                   expected_run_id=task.run_id)
+            raise
+        except Exception:
+            # No exception repr or message: provider errors can contain keys,
+            # connection strings, user data or external API response bodies.
+            return self.store.finish_task(task.owner_id, task.id, "failed", error_code="execution_failed",
+                                          expected_run_id=task.run_id)
+        result = output.result if output.result is not None else {"text": output.text}
+        return self.store.finish_task(task.owner_id, task.id, output.status, result,
+                                      output.error_code, expected_run_id=task.run_id,
+                                      assistant_text=output.text)

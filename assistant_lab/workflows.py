@@ -90,7 +90,8 @@ def _report_snapshot(path: Path) -> bytes:
 class WorkflowRunner:
     def __init__(self, model: ChatModel, registry: SkillRegistry, log: EventLog,
                  output_dir: Path, max_steps: int = 8, max_tool_calls: int = 8,
-                 read_budget: int = 16_384, on_event: Callable[[str], None] | None = None):
+                 read_budget: int = 16_384, on_event: Callable[[str], None] | None = None,
+                 context_manager=None):
         for value in (max_steps, max_tool_calls):
             if type(value) is not int or not 1 <= value <= 50:
                 raise WorkflowError("Лимиты этапа должны быть от 1 до 50.")
@@ -104,6 +105,7 @@ class WorkflowRunner:
         self.max_tool_calls = max_tool_calls
         self.read_budget = read_budget
         self.on_event = on_event
+        self.context_manager = context_manager
 
     def _validate(self, steps: list[WorkflowStep]) -> None:
         if not isinstance(steps, (list, tuple)) or not 1 <= len(steps) <= _MAX_STAGES:
@@ -193,7 +195,8 @@ class WorkflowRunner:
                              "на фактически полученные материалы этого этапа, с их путями и строками.")
                 result = AgentRunner(self.model, tools, self.log, max_steps=self.max_steps,
                                      max_tool_calls=self.max_tool_calls, on_event=self.on_event,
-                                     system_prompt=tools.system_prompt).run(task)
+                                     system_prompt=tools.system_prompt,
+                                     context_manager=self.context_manager).run(task)
                 if result.status == "completed":
                     if not files.report_saved:
                         result = RunResult("failed", "Этап завершился без подтверждённого отчёта. "

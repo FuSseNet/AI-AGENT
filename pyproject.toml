@@ -9,6 +9,9 @@ description = "Учебный персональный ассистент с с�
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+
 [tool.setuptools.packages.find]
 include = ["assistant_lab*"]
 
