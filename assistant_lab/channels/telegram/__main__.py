@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import hmac
+import json
 from pathlib import Path
 import secrets
 import sys
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 from ...config import ConfigError, load_env
 from ...storage import PostgresStore, StorageError
 from .channel import command_menu, issue_link, receive
+from .lifecycle import panel_state
 
 
 def webhook_app(store, owner, bot_id, secret, memory=False):
@@ -69,6 +71,19 @@ async def run(args):
         with store.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(724816203)")
             conn.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+        if args.action in {"panel", "connect", "halt-poll"}:
+            state = panel_state(store, args.owner, me.id, me.username, args.conversation, args.action == "halt-poll")
+            if state.get("conflict"):
+                raise ConfigError("Бот или владелец уже привязан к другому профилю БД. Выберите тот же --owner.")
+            if args.action == "connect":
+                if (await bot.get_webhook_info()).url:
+                    raise ConfigError("Включён webhook. Для перехода на polling сначала снимите его командой stop.")
+                if not state["linked"]:
+                    code = issue_link(store, args.owner, me.id)
+                    if code:
+                        state["pair_url"] = f"{state['url']}?start={code}"
+            print(json.dumps(state))
+            return
         if args.action == "pair":
             code = issue_link(store, args.owner, me.id)
             print(f"https://t.me/{me.username}?start={code}" if code else "Привязка уже существует или профиль занят.")
@@ -81,25 +96,34 @@ async def run(args):
                 return 2
         commands = [BotCommand(command=k, description=v) for k,v in command_menu(memory).items()]
         if args.action == "poll":
-            await bot.delete_webhook(drop_pending_updates=False)
-            await bot.set_my_commands(commands)
-            print("Polling запущен. Ctrl+C для остановки.", flush=True)
-            async with asyncio.TaskGroup() as group:
-                group.create_task(pump(store, bot, args.owner))
-                offset = None
-                while True:
-                    try:
-                        updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message"])
-                    except TelegramRetryAfter as error:
-                        await asyncio.sleep(error.retry_after)
-                        continue
-                    except TelegramNetworkError:
-                        await asyncio.sleep(2)
-                        continue
-                    for update in updates:
-                        await asyncio.to_thread(receive, store, args.owner, me.id,
-                                                update.model_dump(by_alias=True, exclude_none=True), memory)
-                        offset = update.update_id + 1
+            with store.connection() as lease:
+                lease.autocommit = True
+                if not lease.execute("SELECT pg_try_advisory_lock(%s) AS ok", (-me.id,)).fetchone()["ok"]:
+                    print("Polling уже запущен.", flush=True)
+                    return
+                lease.execute("UPDATE assistant_lab.tg_owner SET stop_poll=false WHERE owner_id=%s", (args.owner,))
+                await bot.delete_webhook(drop_pending_updates=False)
+                await bot.set_my_commands(commands)
+                print("Polling запущен. Ctrl+C для остановки.", flush=True)
+                async with asyncio.TaskGroup() as group:
+                    sender = group.create_task(pump(store, bot, args.owner))
+                    offset = None
+                    while not lease.execute("SELECT stop_poll FROM assistant_lab.tg_owner WHERE owner_id=%s",
+                                            (args.owner,)).fetchone()["stop_poll"]:
+                        try:
+                            updates = await bot.get_updates(offset=offset, timeout=5, allowed_updates=["message"])
+                        except TelegramRetryAfter as error:
+                            await asyncio.sleep(error.retry_after)
+                            continue
+                        except TelegramNetworkError:
+                            await asyncio.sleep(2)
+                            continue
+                        for update in updates:
+                            await asyncio.to_thread(receive, store, args.owner, me.id,
+                                                    update.model_dump(by_alias=True, exclude_none=True), memory)
+                            offset = update.update_id + 1
+                    sender.cancel()
+            return
         url = urlsplit(args.public_url)
         if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment or url.path not in ("", "/"):
             raise ConfigError("Для webhook укажите публичный HTTPS-адрес через --public-url.")
@@ -124,6 +148,8 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("pair", "check", "stop", "poll"):
         sub.add_parser(name)
+    for name in ("panel", "connect", "halt-poll"):
+        sub.add_parser(name).add_argument("--conversation")
     serve = sub.add_parser("serve")
     serve.add_argument("--public-url", required=True)
     serve.add_argument("--port", type=int, default=8765)

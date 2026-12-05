@@ -284,13 +284,6 @@ class PostgresStore:
             self._get_conversation(conn, owner_id, conversation_id, lock=True)
             self._append(conn, owner_id, conversation_id, role, content, extra)
 
-    def messages_after(self, owner_id: str, conversation_id: str, cursor: int) -> list[dict]:
-        with self.connection() as conn:
-            self._get_conversation(conn, owner_id, checked_id(conversation_id))
-            return conn.execute("""SELECT sequence,role,content FROM assistant_lab.messages
-                WHERE conversation_id=%s AND owner_id=%s AND sequence>%s
-                ORDER BY sequence LIMIT 100""", (conversation_id,owner_id,cursor)).fetchall()
-
     def history(self, owner_id: str, conversation_id: str) -> list[dict]:
         owner_id, conversation_id = _owner(owner_id), checked_id(conversation_id)
         with self.connection() as conn:

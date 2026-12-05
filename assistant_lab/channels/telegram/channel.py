@@ -90,7 +90,8 @@ def receive(store, owner, bot_id, update, memory=False):
             cmd, arg = "/chats", arg[5:]
         if cmd == "/new":
             cid = str(uuid4())
-            conn.execute("INSERT INTO assistant_lab.conversations(id,owner_id) VALUES(%s,%s)", (cid, owner))
+            conn.execute("INSERT INTO assistant_lab.conversations(id,owner_id,title) VALUES(%s,%s,%s)",
+                         (cid, owner, arg[:100] or None))
             conn.execute("INSERT INTO assistant_lab.tg_topics(conversation_id,owner_id,title) VALUES(%s,%s,%s)",
                          (cid, owner, (arg or "Новый разговор")[:100]))
             queue(conn, owner, conversation=cid, text=f"Новый разговор {cid}")

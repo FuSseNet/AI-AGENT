@@ -17,8 +17,8 @@ def main():
         from .app import ChatApp
         store = PostgresStore(load_env(args.env_file).get("ASSISTANT_DATABASE_URL", ""))
         store.initialize_schema()
-        owner = "mock:" + args.owner if args.mock else args.owner
-        ChatApp(AssistantService(store), owner, mock=args.mock).run()
+        owner = "mock:" + args.owner if args.mock and args.owner != "telegram-smoke" else args.owner
+        ChatApp(AssistantService(store), owner, mock=args.mock, env_file=args.env_file).run()
     except ModuleNotFoundError:
         print('Установите зависимости: python -m pip install -e ".[tui]"', file=sys.stderr)
         return 2

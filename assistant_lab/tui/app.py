@@ -14,6 +14,7 @@ from .welcome import Beacon
 from .chat_pane import ChatPane
 from .notifications import TextualNotices
 from .mock import mock_loop
+from .telegram_panel import TelegramControl, TelegramPanel
 
 
 class ChatApp(App):
@@ -21,11 +22,12 @@ class ChatApp(App):
     BINDINGS = [("ctrl+n", "new_chat", "Новый чат"), ("ctrl+l", "chats", "Разговоры"),
                 ("ctrl+q", "quit", "Выход")]
 
-    def __init__(self, service, owner, *, mock=False):
+    def __init__(self, service, owner, *, mock=False, env_file=Path("deploy/assistant.env")):
         super().__init__()
         self.service = service
         self.owner = owner
         self.mock = mock
+        self.telegram = TelegramControl(env_file, owner)
         self.skill_source = SkillSource(SkillRegistry())
         self.sidebar = Sidebar()
         self.chat = ChatPane(self.skill_source)
@@ -98,8 +100,13 @@ class ChatApp(App):
         yield from super().get_system_commands(screen)
         yield SystemCommand("Новый чат", "Создать разговор", self.action_new_chat)
         yield SystemCommand("К списку чатов", "Выбрать разговор", self.action_chats)
+        yield SystemCommand("Telegram: подключить бота", "Запуск, ссылка привязки, состояние и остановка", self.action_telegram)
         if self.current:
             yield SystemCommand("Переименовать чат", "Задать название текущему разговору", self.action_rename_chat)
+
+    def action_telegram(self):
+        if not isinstance(self.screen, TelegramPanel):
+            self.push_screen(TelegramPanel(self.telegram, self.owner, self.current))
 
     def action_chats(self):
         if self.current:
@@ -147,14 +154,14 @@ class ChatApp(App):
         goal = event.value.strip()
         if not goal or not self.current:
             return
-        metadata = {"kind":"chat"}
+        metadata = {"kind":"chat", "source":"tui"}
         if goal.startswith("/"):
             command = goal.split(maxsplit=1)[0][1:].casefold()
             skill = self.skill_source.skills.get(command)
             if skill is None:
                 self.notices.info("Навык не найден. Введите / для списка навыков.")
                 return
-            metadata = {"kind":"skill", "skill":skill.name, "project":str(Path.cwd())}
+            metadata = {"kind":"skill", "skill":skill.name, "project":str(Path.cwd()), "source":"tui"}
         try:
             await asyncio.to_thread(self.service.submit, self.owner, self.current, goal, metadata)
         except StorageError as error:

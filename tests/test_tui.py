@@ -3,6 +3,7 @@ import importlib.util
 import asyncio
 import os
 import unittest
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from assistant_lab.service import AssistantService
@@ -46,6 +47,18 @@ class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
         app = ChatApp(service, owner)
         async with app.run_test() as pilot:
             self.assertTrue(app.query_one("#welcome").display)
+            app.telegram.request = AsyncMock(return_value={"linked": False, "running": False,
+                "stopping": False, "url": "https://t.me/demo_bot", "topic": None})
+            await pilot.press("ctrl+p", *"Telegram")
+            await pilot.pause(0.4)
+            await pilot.press("enter")
+            await pilot.pause()
+            app.telegram.request.assert_awaited_with("panel", None)
+            app.telegram.request.return_value.update(running=True, pair_url="https://t.me/demo_bot?start=demo")
+            await pilot.click("#connect")
+            await pilot.pause()
+            self.assertEqual(app.screen.query_one("#tg-link").url, app.telegram.request.return_value["pair_url"])
+            await pilot.press("escape")
             self.assertEqual(app.sidebar.region.width, 16)
             self.assertEqual(app.welcome.region.width, 64)
             await pilot.press("ctrl+n")

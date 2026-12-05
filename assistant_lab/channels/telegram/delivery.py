@@ -62,7 +62,8 @@ async def deliver(conn, bot, owner, chat, event):
         if incoming:
             text = prefix + body
         else:
-            text = f"{prefix}из CLI\nВы: {task['goal']}\n\nАссистент: {body}"
+            channel = "TUI" if task["metadata"].get("source") == "tui" else "CLI"
+            text = f"{prefix}из {channel}\nВы: {task['goal']}\n\nАссистент: {body}"
         if pending:
             # Keep the editable placeholder to one message; full text follows at completion.
             text = next(chunks(text, 3400))

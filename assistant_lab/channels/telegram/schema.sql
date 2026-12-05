@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS assistant_lab.tg_owner (
 CREATE TABLE IF NOT EXISTS assistant_lab.tg_updates (
     bot_id bigint NOT NULL, update_id bigint NOT NULL, PRIMARY KEY(bot_id,update_id)
 );
+ALTER TABLE assistant_lab.tg_owner ADD COLUMN IF NOT EXISTS stop_poll boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS assistant_lab.tg_topics (
     conversation_id uuid PRIMARY KEY, owner_id text NOT NULL, title text NOT NULL,
     thread_id bigint, UNIQUE(owner_id,thread_id),
@@ -36,7 +37,8 @@ BEGIN
     IF NOT FOUND THEN RETURN NEW; END IF;
     IF TG_OP='INSERT' THEN
         INSERT INTO assistant_lab.tg_topics(conversation_id,owner_id,title)
-            VALUES(NEW.conversation_id,NEW.owner_id,'Разговор ' || left(NEW.conversation_id::text,8))
+            SELECT id,owner_id,coalesce(title,'Разговор ' || left(id::text,8))
+                FROM assistant_lab.conversations WHERE id=NEW.conversation_id
             ON CONFLICT DO NOTHING;
     END IF;
     IF EXISTS(SELECT FROM assistant_lab.tg_topics WHERE conversation_id=NEW.conversation_id) THEN
