@@ -236,6 +236,13 @@ class PostgresStore:
             self._get_conversation(conn, owner_id, conversation_id, lock=True)
             self._append(conn, owner_id, conversation_id, role, content, extra)
 
+    def messages_after(self, owner_id: str, conversation_id: str, cursor: int) -> list[dict]:
+        with self.connection() as conn:
+            self._get_conversation(conn, owner_id, checked_id(conversation_id))
+            return conn.execute("""SELECT sequence,role,content FROM assistant_lab.messages
+                WHERE conversation_id=%s AND owner_id=%s AND sequence>%s
+                ORDER BY sequence LIMIT 100""", (conversation_id,owner_id,cursor)).fetchall()
+
     def history(self, owner_id: str, conversation_id: str) -> list[dict]:
         owner_id, conversation_id = _owner(owner_id), checked_id(conversation_id)
         with self.connection() as conn:
@@ -255,11 +262,14 @@ class PostgresStore:
             raise StorageError("Метаданные задачи должны быть объектом.")
         encoded = _json(metadata or {}, 32_768)
         with self.connection() as conn:
-            self._get_conversation(conn, owner_id, conversation_id, lock=True)
-            row = conn.execute("INSERT INTO assistant_lab.tasks(id,owner_id,conversation_id,goal,status,metadata) "
-                               "VALUES(%s::uuid,%s,%s::uuid,%s,'queued',%s::jsonb) RETURNING *",
-                               (str(uuid4()), owner_id, conversation_id, goal, encoded)).fetchone()
-            return _task(row)
+            return self.enqueue(conn, owner_id, conversation_id, goal, encoded)
+
+    def enqueue(self, conn, owner_id, conversation_id, goal, encoded):
+        self._get_conversation(conn, owner_id, conversation_id, lock=True)
+        row = conn.execute("INSERT INTO assistant_lab.tasks(id,owner_id,conversation_id,goal,status,metadata) "
+                           "VALUES(%s::uuid,%s,%s::uuid,%s,'queued',%s::jsonb) RETURNING *",
+                           (str(uuid4()), owner_id, conversation_id, checked_text(goal, "Поручение", 32768), encoded)).fetchone()
+        return _task(row)
 
     def get_task(self, owner_id: str, task_id: str) -> Task:
         owner_id, task_id = _owner(owner_id), checked_id(task_id)
@@ -298,7 +308,9 @@ class PostgresStore:
             if conversation is None:
                 return None
             row = conn.execute("SELECT * FROM assistant_lab.tasks WHERE conversation_id=%s::uuid "
-                               "AND status='queued' ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1",
+                               "AND status='queued' ORDER BY CASE WHEN jsonb_typeof(metadata->'turn_number')='number' "
+                               "THEN (metadata->>'turn_number')::numeric END NULLS FIRST,created_at,id "
+                               "FOR UPDATE SKIP LOCKED LIMIT 1",
                                (str(conversation["id"]),)).fetchone()
             if row is None:
                 return None
