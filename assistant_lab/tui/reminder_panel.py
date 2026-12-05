@@ -107,8 +107,12 @@ class ReminderPanel(ModalScreen):
                                              when.isoformat(timespec="minutes"), self.query_one("#body", Input).value,
                                              self.query_one("#repeat", Select).value)
         except StorageError as error:
+            if not self.is_attached:
+                return
             self.query_one("#feedback", Label).update(str(error))
             event.button.disabled = False
+            return
+        if not self.is_attached:
             return
         self.notify("Напоминание сохранено на " + result["due_at"])
         self.dismiss()

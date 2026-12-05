@@ -44,7 +44,11 @@ class ReminderList(ModalScreen):
         try:
             rows = await asyncio.to_thread(active_reminders, self.store, self.owner, self.conversation)
         except StorageError as error:
+            if not self.is_attached:
+                return
             feedback.update(str(error))
+            return
+        if not self.is_attached:
             return
         labels = {"once": "Однократно", "hourly": "Каждый час", "daily": "Каждый день", "weekly": "Каждую неделю"}
         self.repeats = {str(row["id"]): row["recurrence"] for row in rows}
@@ -73,8 +77,12 @@ class ReminderList(ModalScreen):
         try:
             canceled = await asyncio.to_thread(cancel_reminder, self.store, self.owner, self.conversation, option.id)
         except StorageError as error:
+            if not self.is_attached:
+                return
             self.query_one("#feedback", Label).update(str(error))
             event.button.disabled = False
+            return
+        if not self.is_attached:
             return
         self.notify("Напоминание отменено." if canceled else "Напоминание уже не активно.")
         await self.reload_list()

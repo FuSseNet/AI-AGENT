@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 
-from .sandbox import DockerSandbox, SandboxError
+from .sandbox import DockerSandbox, SandboxError, safe_relative
 
 
 # This is application code, not a script loaded from the project or a skill.
@@ -52,7 +53,7 @@ def secret(name):
         re.search(r'(?:^|_)(?:private_keys?|privatekeys?|api_keys?|apikeys?|service_account|serviceaccount)(?:_|$)',
                   re.sub(r'[.\-\s]+','_',stem))))
 
-def safe(value, directory=False):
+def safe(value, directory=False, root=ROOT):
     if value == '.' and directory:
         return ROOT
     if not isinstance(value,str) or not value or len(value)>1024 or PureWindowsPath(value).drive or PureWindowsPath(value).root:
@@ -64,9 +65,9 @@ def safe(value, directory=False):
             or part.split('.')[0].lower() in RESERVED or part.lower() in SKIP
             or part.startswith('.') and not hidden(part,is_dir) or not is_dir and secret(part)):
             fail('Path excluded')
-    path = ROOT.joinpath(*parts)
+    path = root.joinpath(*parts)
     for parent in [*reversed(path.parents),path]:
-        if parent == ROOT or ROOT in parent.parents:
+        if parent == root or root in parent.parents:
             if parent.exists() or parent.is_symlink():
                 info=parent.lstat()
                 if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
@@ -159,7 +160,9 @@ def run(request):
         return {'ok':True,'entries':entries,'truncated':truncated,'scanned':scanned}
     if operation=='read_file':
         if set(args)-{'path','start_line','max_lines','max_bytes'} or 'path' not in args: fail('Invalid read arguments')
-        path=safe(args['path']); start=args.get('start_line',1); maximum=args.get('max_lines',200)
+        value=args['path']
+        path=safe(value[8:],root=Path('/inputs')) if value.startswith('/inputs/') else safe(value)
+        start=args.get('start_line',1); maximum=args.get('max_lines',200)
         budget=args.get('max_bytes',16384)
         if (type(start)!=int or start<1 or type(maximum)!=int or not 1<=maximum<=500
             or type(budget)!=int or not 1<=budget<=16384): fail('Invalid fragment bounds')
@@ -221,7 +224,8 @@ class SandboxToolSet:
             raise SandboxError("Неверный бюджет чтения.")
         self.backend = backend
         self.remaining_read_bytes = read_budget
-        self.mode = backend.manager.load(backend.task_id).mode
+        snapshot = backend.manager.load(backend.task_id)
+        self.mode, self.git = snapshot.mode, snapshot.git
 
     @property
     def definitions(self) -> list[dict]:
@@ -248,7 +252,55 @@ class SandboxToolSet:
                             {"path": path, "expected_sha256": digest, "old_text": {"type": "string"},
                              "new_text": {"type": "string"}},
                             ["path", "expected_sha256", "old_text", "new_text"])])
+        if self.git:
+            definitions.extend([
+                _definition("git_status", "Состояние рабочей копии и индекса снимка.", {}, []),
+                _definition("git_diff", "Изменения рабочей копии или индекса снимка.",
+                            {"staged": {"type": "boolean"}, "path": path}, []),
+                _definition("git_log", "Последние коммиты текущей ветки снимка.", {}, []),
+                _definition("git_show", "Показать коммит снимка по хешу, по умолчанию HEAD.",
+                            {"commit": {"type": "string"}}, [])])
+            if self.mode == "edit":
+                definitions.extend([
+                    _definition("git_stage", "Добавить путь в индекс снимка.", {"path": path}, ["path"]),
+                    _definition("git_commit", "Создать коммит из индекса снимка.",
+                                {"message": {"type": "string"}}, ["message"]),
+                    _definition("git_switch", "Переключить ветку снимка, create=true создаёт новую.",
+                                {"branch": {"type": "string"}, "create": {"type": "boolean"}}, ["branch"])])
         return definitions
+
+    def _git(self, name, args):
+        if "path" in args:
+            safe_relative(args["path"])
+        for flag in ("staged", "create"):
+            if flag in args and type(args[flag]) is not bool:
+                raise ValueError()
+        if name == "git_status":
+            argv = ["status", "--short", "--branch"]
+        elif name == "git_log":
+            argv = ["log", "-20", "--oneline", "--decorate"]
+        elif name == "git_diff":
+            argv = ["diff", *(["--cached"] if args.get("staged") else []), "--"]
+            if "path" in args:
+                argv.append(args["path"])
+        elif name == "git_show":
+            commit = args.get("commit", "HEAD")
+            if commit != "HEAD" and not re.fullmatch(r"[a-fA-F0-9]{4,40}", commit):
+                raise ValueError()
+            argv = ["show", commit, "--"]
+        elif name == "git_stage":
+            argv = ["add", "--", args["path"]]
+        elif name == "git_commit":
+            message = args["message"]
+            if not isinstance(message, str) or not message.strip() or len(message) > 4096:
+                raise ValueError()
+            argv = ["commit", "-m", message]
+        else:
+            branch = args["branch"]
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", branch):
+                raise ValueError()
+            argv = ["switch", *(["-c"] if args.get("create") else []), branch]
+        return self.backend.git_command(argv)
 
     def execute(self, name: str, arguments: dict) -> dict:
         if not isinstance(arguments, dict):
@@ -260,6 +312,8 @@ class SandboxToolSet:
         if set(arguments) - set(schema["properties"]) or not set(schema["required"]) <= set(arguments):
             return {"ok": False, "error": "Invalid tool arguments"}
         try:
+            if name.startswith("git_"):
+                return self._git(name, arguments)
             if name == "run_shell":
                 return self.backend.shell(arguments["command"], shell=arguments.get("shell", "bash"))
             parameters = dict(arguments)

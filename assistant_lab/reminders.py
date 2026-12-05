@@ -34,7 +34,11 @@ def schedule(store, owner, conversation, when, text, repeat="once"):
         conn.execute("""INSERT INTO assistant_lab.reminders
             (id,owner_id,conversation_id,due_at,time_zone,body,recurrence) VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                      (rid, owner, conversation, due, zone, body, repeat))
-    return {"ok": True, "reminder_id": rid, "due_at": local.isoformat(), "repeat": repeat}
+        linked = (_delivery_installed(conn) and conn.execute(
+            "SELECT 1 FROM assistant_lab.tg_owner WHERE owner_id=%s AND user_id IS NOT NULL", (owner,)).fetchone() is not None)
+    return {"ok": True, "reminder_id": rid, "due_at": local.isoformat(), "repeat": repeat,
+            "delivery_status": "scheduled" if linked else "awaiting_telegram_link",
+            "delivery_requires_running_channel": True}
 
 
 def _delivery_installed(conn):
@@ -72,7 +76,10 @@ def cancel_reminder(store, owner, conversation, reminder_id):
 class ReminderTools:
     definitions = [{"type": "function", "function": {
         "name": "create_reminder",
-        "description": "По явной просьбе пользователя создать напоминание в Telegram-теме этого разговора.",
+        "description": "По явной просьбе пользователя сохранить напоминание для Telegram-темы этого разговора. "
+                       "Доставка требует привязанного Telegram и работающего polling/webhook. "
+                       "Успех означает сохранение расписания, а не уже выполненную доставку; "
+                       "при awaiting_telegram_link сообщи, что сначала нужно привязать Telegram.",
         "parameters": {"type": "object", "properties": {
             "when": {"type": "string", "description": "Будущая дата и время ISO 8601. Без смещения используется Asia/Tomsk."},
             "text": {"type": "string", "description": "Текст напоминания."},

@@ -34,6 +34,77 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")
 class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(importlib.util.find_spec("textual"), "Requires TUI extra")
+    async def test_persistent_workspace_and_queued_tasks(self):
+        from tempfile import TemporaryDirectory
+        from assistant_lab.sandbox import SnapshotManager
+        from assistant_lab.tui.app import ChatApp
+        from assistant_lab.storage import StorageError
+
+        url = os.environ["ASSISTANT_TEST_DATABASE_URL"]
+        store = PostgresStore(url)
+        store.initialize_schema()
+        owner, bot_id = str(uuid4()), uuid4().int % 2**50
+        with store.connection() as conn:
+            conn.execute(Path("assistant_lab/channels/telegram/schema.sql").read_text(encoding="utf8"))
+        self.addCleanup(self.clean, store, owner, bot_id)
+        service = AssistantService(store)
+        cid = service.new_conversation(owner).id
+        other = service.new_conversation(owner).id
+        with store.connection() as conn:
+            conn.execute("INSERT INTO assistant_lab.tg_owner(owner_id,bot_id,user_id) VALUES(%s,%s,12)", (owner,bot_id))
+            conn.execute("INSERT INTO assistant_lab.tg_topics VALUES(%s,%s,'Demo',42)", (cid,owner))
+
+        def incoming(index, text):
+            receive(PostgresStore(url), owner, bot_id, {"update_id": index, "message": {
+                "chat": {"type": "private", "id": 12}, "from": {"id": 12}, "text": text, "message_thread_id": 42}})
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"ASSISTANT_SNAPSHOT_STORE": str(Path(tmp)/"snapshots")}):
+            source = Path(tmp)/"project"
+            source.mkdir()
+            manager = SnapshotManager(Path(tmp)/"snapshots")
+            manager.create(source, task_id="demo-a", mode="edit")
+            manager.create(source, task_id="demo-b", mode="read")
+            app = ChatApp(service, owner)
+            async with app.run_test() as pilot:
+                app.select_chat(cid)
+                app.action_snapshot()
+                await pilot.pause()
+                await pilot.press("down","enter")
+                await pilot.pause()
+                self.assertIn("demo-a", str(app.query_one("#snapshot").content))
+            restarted = ChatApp(AssistantService(PostgresStore(url)), owner)
+            async with restarted.run_test():
+                restarted.select_chat(cid)
+                await restarted.sync_view()
+                self.assertIn("demo-a · edit", str(restarted.query_one("#snapshot").content))
+            incoming(1, "/where")
+            with store.connection() as conn:
+                row = conn.execute("SELECT payload FROM assistant_lab.tg_delivery WHERE owner_id=%s ORDER BY id DESC LIMIT 1",
+                                   (owner,)).fetchone()
+                self.assertIn("demo-a · edit", row["payload"]["text"])
+            incoming(2,"Первое")
+            service.bind_snapshot(owner,cid,"demo-b",manager)
+            service.submit(owner,cid,"Второе")
+            def check(task, expected):
+                self.assertEqual((task.metadata["kind"],task.metadata["snapshot_id"],task.metadata["snapshot_revision"]),
+                                 ("sandbox",*expected))
+                return "Готово"
+            for expected in (("demo-a",1),("demo-b",2)):
+                result = service.tick(lambda task, history: check(task,expected),owner)
+                self.assertEqual(result.status,"completed")
+            with self.assertRaises(StorageError):
+                service.bind_snapshot("other-owner",cid,None,manager)
+            self.assertNotIn("snapshot_id",service.submit(owner,other,"Другой чат").metadata)
+            (manager.root/"demo-b").rename(manager.root/"moved")
+            incoming(3,"/where")
+            with store.connection() as conn:
+                row = conn.execute("SELECT payload FROM assistant_lab.tg_delivery WHERE owner_id=%s ORDER BY id DESC LIMIT 1",
+                                   (owner,)).fetchone()
+                self.assertIn("недоступен",row["payload"]["text"])
+            service.bind_snapshot(owner,cid,None,manager)
+            self.assertNotIn("snapshot_id",service.submit(owner,cid,"Без снимка").metadata)
+
+    @unittest.skipUnless(importlib.util.find_spec("textual"), "Requires TUI extra")
     async def test_cancel_series_from_chat_reminder_list(self):
         from datetime import datetime, timedelta, timezone
         from textual.app import App

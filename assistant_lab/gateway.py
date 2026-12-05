@@ -16,6 +16,7 @@ from uuid import uuid4
 from .config import ConfigError
 from .providers import LocalChatModel, ModelError
 from .telemetry import span, set_current_attributes
+from .task_control import checkpoint
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,32 @@ class TaskBudget:
             raise BudgetExceeded("Исчерпано время задачи.")
         return remaining
 
+    def restore_usage(self, records: list[dict]) -> None:
+        """Carry persisted request charges into a fresh continuation attempt."""
+        if not isinstance(records, list):
+            raise ModelError("Недопустимый сохранённый учёт задачи.")
+        requests = charged = known = unknown = 0
+        for record in records:
+            if not isinstance(record, dict) or type(record.get("usage_known")) is not bool:
+                raise ModelError("Недопустимый сохранённый учёт задачи.")
+            reservation, total = record.get("reserved_tokens"), record.get("total_tokens")
+            if type(reservation) is not int or reservation < 1:
+                raise ModelError("Недопустимый сохранённый учёт задачи.")
+            if record["usage_known"]:
+                if type(total) is not int or total < 0:
+                    raise ModelError("Недопустимый сохранённый учёт задачи.")
+                known += total
+                charged += total
+            else:
+                unknown += 1
+                charged += reservation
+            requests += 1
+        with self._lock:
+            if self.requests or self.charged_tokens or self.known_tokens or self.unknown_requests:
+                raise ModelError("Учёт можно восстановить только в новом бюджете попытки.")
+            self.requests, self.charged_tokens = requests, charged
+            self.known_tokens, self.unknown_requests = known, unknown
+
     def settle(self, reservation: int, usage: TokenUsage | None) -> None:
         with self._lock:
             if usage is None:
@@ -112,6 +139,7 @@ class GatewayClient(LocalChatModel):
         self.last_result: ModelResult | None = None
 
     def _invoke(self, endpoint: str, payload: dict, purpose: str, reserve: int) -> tuple[dict, str, int]:
+        checkpoint()
         self.budget.reserve(reserve)
         request_id = uuid4().hex
         set_current_attributes(request_id=request_id)
@@ -126,7 +154,7 @@ class GatewayClient(LocalChatModel):
             data = self._request(endpoint, payload)
             usage = TokenUsage.parse(data.get("usage"))
             status = "response_received"
-            return data, request_id, round((monotonic() - start) * 1000)
+            result = data, request_id, round((monotonic() - start) * 1000)
         finally:
             self.timeout = previous_timeout
             self.budget.settle(reserve, usage)
@@ -144,6 +172,10 @@ class GatewayClient(LocalChatModel):
                     self.recorder(record)
                 except Exception:
                     raise ModelError("Не удалось сохранить учёт запроса шлюза.") from None
+            # A canceled synchronous HTTP call may still finish at the provider.
+            # Settle/persist usage even on HTTP failure before honoring the stop.
+            checkpoint()
+        return result
 
     def complete_result(self, messages: list[dict], tools: list[dict], *,
                         purpose: str = "generation", max_tokens: int | None = None) -> ModelResult:

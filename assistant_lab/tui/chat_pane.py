@@ -2,7 +2,7 @@ from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import OptionList, RichLog, Static
 
-from .composer import ChatInput, CommandHighlight
+from .composer import ChatInput, CommandHighlight, FileSource
 from .messages import AgentMessage, user_message
 from .parser import MessageParser, parse_message
 
@@ -49,6 +49,7 @@ class ChatPane(Vertical):
     def __init__(self, skills, parser: MessageParser = parse_message):
         super().__init__(id="main")
         self.skills = skills
+        self.files = FileSource()
         self.parser = parser
         self.highlight = CommandHighlight(skills)
 
@@ -56,8 +57,9 @@ class ChatPane(Vertical):
         yield Static("", id="title", markup=False)
         yield Transcript()
         yield Static("", id="status", markup=False)
+        yield Static("", id="snapshot", markup=False)
         yield OptionList(id="suggestions")
-        yield ChatInput([self.skills], highlighter=CommandHighlight(self.skills, partial=True),
+        yield ChatInput([self.skills, self.files], highlighter=CommandHighlight(self.skills, partial=True),
                         placeholder="Сообщение · / навыки", id="message")
 
     @property

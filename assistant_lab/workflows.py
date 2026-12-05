@@ -21,6 +21,7 @@ from .skills import SkillRegistry
 from .skill_tools import SkillToolSet, minimum_input_files
 from .tools import FileTools
 from .telemetry import span
+from .task_control import checkpoint
 
 
 _MAX_STAGES = 8
@@ -151,6 +152,7 @@ class WorkflowRunner:
             return result
 
     def _run(self, steps: list[WorkflowStep]) -> WorkflowResult:
+        checkpoint()
         try:
             self._validate(steps)
         except OSError:
@@ -167,6 +169,7 @@ class WorkflowRunner:
             return WorkflowResult(status, text, tuple(stages), total_steps, calls)
 
         for step in steps:
+            checkpoint()
             with span("workflow.stage", attributes={"stage": step.step_id, "skill": step.skill}) as stage_trace:
                 self.log.emit("stage_started", stage=step.step_id, skill=step.skill, status="running")
                 if self.on_event is not None:
@@ -218,6 +221,7 @@ class WorkflowRunner:
                                          max_tool_calls=self.max_tool_calls, on_event=self.on_event,
                                          system_prompt=system_prompt,
                                          context_manager=self.context_manager).run(task)
+                    checkpoint()
                     if result.status == "completed":
                         if not files.report_saved:
                             result = RunResult("failed", "Этап завершился без подтверждённого отчёта. "

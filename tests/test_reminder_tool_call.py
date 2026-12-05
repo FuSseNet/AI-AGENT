@@ -93,6 +93,8 @@ class ReminderToolCallTests(unittest.TestCase):
         self.assertEqual(reply["tool_call_id"], "call_reminder")
         receipt = json.loads(reply["content"])
         self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["delivery_status"], "awaiting_telegram_link")
+        self.assertTrue(receipt["delivery_requires_running_channel"])
         with store.connection() as conn:
             rows = conn.execute("""SELECT id::text, conversation_id::text, due_at, body
                 FROM assistant_lab.reminders WHERE owner_id=%s""", (owner,)).fetchall()

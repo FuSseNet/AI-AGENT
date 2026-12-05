@@ -25,8 +25,14 @@ def workflow_metadata(projects: list[Path], mode: str) -> dict:
 
 def _validated(task) -> tuple[str, tuple[Path, ...]]:
     data = task.metadata
-    if not isinstance(data, dict) or set(data) != {"kind", "mode", "projects"} or data["kind"] != "workflow":
+    required = {"kind", "mode", "projects"}
+    if (not isinstance(data, dict) or not required <= set(data)
+            or set(data) - required - {"source", "turn_number"} or data["kind"] != "workflow"):
         raise WorkflowError("Некорректные метаданные workflow.")
+    if ("source" in data and (not isinstance(data["source"], str) or data["source"] not in {"cli", "tui", "telegram"})
+            or "turn_number" in data and (type(data["turn_number"]) is not int
+                or not 1 <= data["turn_number"] < 2**63)):
+        raise WorkflowError("Некорректные метаданные канала workflow.")
     projects = data["projects"]
     if (not isinstance(projects, list) or not 1 <= len(projects) <= 4
             or any(not isinstance(p, str) or not p or len(p) > 4096
@@ -69,7 +75,8 @@ def _brief(text: str) -> str:
     return encoded[:8000].decode("utf-8", errors="ignore") + "\n[Ответ сокращён; полный текст в result.json.]"
 
 
-def execute_workflow_task(task, config, gateway, log, *, toolset_wrapper=None) -> ExecutionOutcome:
+def execute_workflow_task(task, config, gateway, log, *, toolset_wrapper=None,
+                          clarifications=None) -> ExecutionOutcome:
     """One gateway/budget; fresh stage histories; no implicit path permissions."""
     mode, roots = _validated(task)  # Recheck on worker; a queued path may have changed.
     output = _new_output(config.root, task.id, task.run_id)
@@ -80,7 +87,9 @@ def execute_workflow_task(task, config, gateway, log, *, toolset_wrapper=None) -
                              reply_tokens=gateway.max_tokens)
     planning_requests = 0
     if mode == "auto_plan":
-        proposal = ModelPlanner(PurposeChatModel(gateway, "planning", context), registry, log).plan(task.goal, list(roots))
+        planner = ModelPlanner(PurposeChatModel(gateway, "planning", context), registry, log)
+        proposal = (planner.plan(task.goal, list(roots), clarifications=clarifications)
+                    if clarifications else planner.plan(task.goal, list(roots)))
         planning_requests = proposal.requests
         if proposal.status != "ready":
             _write_json(output / "planning.json", {"status": proposal.status, "message": proposal.message,
