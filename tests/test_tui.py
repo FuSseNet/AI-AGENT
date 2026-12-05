@@ -37,6 +37,39 @@ class MessageParserTests(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("textual") and os.getenv("ASSISTANT_TEST_DATABASE_URL"),
                      "Requires TUI extra and disposable PostgreSQL")
 class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_choose_snapshot_submit_and_detach(self):
+        from assistant_lab.sandbox import SnapshotManager
+        from assistant_lab.tui.app import ChatApp
+
+        store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        store.initialize_schema()
+        owner = "tui-test-" + str(uuid4())
+        self.addCleanup(self.clean, store, owner)
+        service = AssistantService(store)
+        app = ChatApp(service, owner)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "project").mkdir()
+            app.snapshot_manager = SnapshotManager(root / "snapshots")
+            app.snapshot_manager.create(root / "project", task_id="demo", mode="edit")
+            async with app.run_test() as pilot:
+                await pilot.press("ctrl+n", "ctrl+p", *"sandbox")
+                await pilot.pause(0.4)
+                await pilot.press("enter")
+                await pilot.pause()
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                self.assertIn("demo · edit", str(app.query_one("#snapshot").content))
+                await pilot.press("h", "i", "enter")
+                task = service.list_tasks(owner)[0]
+                self.assertEqual(task.metadata["kind"], "sandbox")
+                self.assertEqual(task.metadata["snapshot_id"], "demo")
+                app.action_snapshot()
+                await pilot.pause()
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertFalse(app.query_one("#snapshot").display)
+
     async def test_send_switch_and_preserve_draft(self):
         from textual.widgets import Input, RichLog
         from assistant_lab.tui.app import ChatApp

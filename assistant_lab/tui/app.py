@@ -16,6 +16,9 @@ from .chat_pane import ChatPane
 from .notifications import TextualNotices
 from .mock import mock_loop
 from .telegram_panel import TelegramControl, TelegramPanel
+from .snapshot_picker import SnapshotPicker
+from ..sandbox import SnapshotManager
+from ..workspace_cli import DEFAULT_STORE
 
 
 class ChatApp(App):
@@ -38,6 +41,8 @@ class ChatApp(App):
         self.current = None
         self.cursor = 0
         self.drafts = {}
+        self.snapshots = {}
+        self.snapshot_manager = SnapshotManager(DEFAULT_STORE)
         self.sync_lock = asyncio.Lock()
         self._sync_timer = None
         self._view_stopped = False
@@ -82,6 +87,7 @@ class ChatApp(App):
                 self.drafts[self.current] = field.value
             self.current, self.cursor = cid, 0
             self.chat.open(self.drafts.get(cid, ""))
+            self.show_snapshot()
         field.focus()
 
     async def sync_view(self):
@@ -125,7 +131,33 @@ class ChatApp(App):
         yield SystemCommand("К списку чатов", "Выбрать разговор", self.action_chats)
         yield SystemCommand("Telegram: подключить бота", "Запуск, ссылка привязки, состояние и остановка", self.action_telegram)
         if self.current:
+            if not self.mock:
+                yield SystemCommand("Выбрать снимок sandbox", "Режим поручений текущего чата", self.action_snapshot)
             yield SystemCommand("Переименовать чат", "Задать название текущему разговору", self.action_rename_chat)
+
+    def action_snapshot(self):
+        cid = self.current
+        def selected(choice):
+            if choice is None:
+                return
+            sid, profile = choice
+            if sid is None:
+                self.snapshots.pop(cid, None)
+            else:
+                self.snapshots[cid] = (sid, *profile)
+            if self.current == cid:
+                self.show_snapshot()
+                self.chat.field.focus()
+        self.push_screen(SnapshotPicker(self.snapshot_manager), selected)
+
+    def show_snapshot(self):
+        from textual.widgets import Static
+        label = self.chat.query_one("#snapshot", Static)
+        selected = self.snapshots.get(self.current)
+        label.display = bool(selected)
+        if selected:
+            sid, mode, git = selected
+            label.update(f"Sandbox · {sid} · {mode}" + (" · Git" if git else ""))
 
     def action_telegram(self):
         if not isinstance(self.screen, TelegramPanel):
@@ -186,7 +218,12 @@ class ChatApp(App):
             return
         cid = self.current
         metadata = {"kind":"chat", "source":"tui"}
-        if goal.startswith("/"):
+        if cid in self.snapshots:
+            if goal.startswith("/"):
+                self.notices.info("Для навыков выберите «Обычный чат» в списке снимков.")
+                return
+            metadata.update(kind="sandbox", snapshot_id=self.snapshots[cid][0])
+        elif goal.startswith("/"):
             command = goal.split(maxsplit=1)[0][1:].casefold()
             skill = self.skill_source.skills.get(command)
             if skill is None:

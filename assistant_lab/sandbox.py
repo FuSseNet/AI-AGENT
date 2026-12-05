@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import stat
 import subprocess
 import threading
@@ -218,6 +219,7 @@ class Snapshot:
     baseline: dict[str, dict]
     includes: tuple[str, ...] = ()
     excludes: tuple[str, ...] = ()
+    git: bool = False
 
     @property
     def work(self) -> Path:
@@ -256,7 +258,7 @@ class SnapshotManager:
                 "limits": asdict(limits)}
 
     def create(self, source: Path, *, mode: str = "read", task_id: str | None = None,
-               limits: SnapshotLimits | None = None,
+               limits: SnapshotLimits | None = None, git: bool = False,
                include: list[str] | tuple[str, ...] | None = None,
                exclude: list[str] | tuple[str, ...] | None = None) -> Snapshot:
         if mode not in {"read", "edit"}:
@@ -294,6 +296,20 @@ class SnapshotManager:
                    "created_at": datetime.now(timezone.utc).isoformat(), "baseline": manifest,
                    "excluded": preview["excluded"], "exclusion_reasons": preview["exclusion_reasons"],
                    "include": preview["include"], "exclude": preview["exclude"]}
+        if git:
+            metadata = destination / "git"
+            metadata.mkdir()
+            os.chmod(metadata, 0o777)
+            snapshot = Snapshot(task_id, destination, source, mode, limits, manifest, git=True)
+            try:
+                DockerSandbox(self, task_id).initialize_git(snapshot)
+            except (SandboxError, OSError, KeyboardInterrupt):
+                # This invocation created the directory exclusively and has not published a profile.
+                _directory_chain(destination)
+                if destination.resolve().parent == self.root.resolve():
+                    shutil.rmtree(destination)
+                raise
+            profile["git"] = True
         _json_write(destination / "profile.json", profile)
         return self.load(task_id)
 
@@ -327,9 +343,14 @@ class SnapshotManager:
                 if _matches(rel, excludes) or includes and not _matches(rel, includes):
                     raise ValueError()
             _directory_chain(directory / "work")
+            git = profile.get("git", False)
+            if type(git) is not bool:
+                raise ValueError()
+            if git:
+                _directory_chain(directory / "git")
         except (KeyError, TypeError, json.JSONDecodeError, UnicodeError, ValueError):
             raise SandboxError("Некорректный или незавершённый профиль snapshot.") from None
-        return Snapshot(task_id, directory, source, profile["mode"], limits, baseline, includes, excludes)
+        return Snapshot(task_id, directory, source, profile["mode"], limits, baseline, includes, excludes, git)
 
     @contextmanager
     def locked(self, task_id: str) -> Iterator[Snapshot]:
@@ -604,7 +625,13 @@ class DockerSandbox:
             raise SandboxError("Недопустимый лимит вывода.")
         self.manager, self.task_id, self.docker = manager, task_id, docker
         self.timeout, self.max_output, self.cancel = timeout, max_output, cancel
-        manager.load(task_id)
+
+    def initialize_git(self, snapshot: Snapshot) -> None:
+        result = self._run_container(snapshot, ["/bin/bash", "-ec",
+            "git init -q -b main && git add -f -A -- . && git commit -q --allow-empty -m 'Initial snapshot'"],
+            initialize_git=True)
+        if result.exit_code != 0 or result.output_limited or result.timed_out or result.canceled:
+            raise SandboxError("Не удалось инициализировать Git в sandbox.")
 
     def _image(self) -> str:
         result = _process([self.docker, "image", "inspect", "--format", "{{.Id}} {{.Os}}", APPROVED_IMAGE],
@@ -618,35 +645,50 @@ class DockerSandbox:
 
     def _execute(self, command: list[str], data: bytes = b"") -> CommandResult:
         with self.manager.locked(self.task_id) as snapshot:
-            if self.cancel and self.cancel.is_set():
-                return CommandResult(None, "", "", canceled=True)
-            image = self._image()
-            work = str(snapshot.work)
-            if any(c in work for c in ",\n\r"):
-                raise SandboxError("Путь mount содержит неподдерживаемый символ.")
-            name = "assistant-lab-" + uuid.uuid4().hex
-            mount = f"type=bind,source={work},target=/work" + (",readonly" if snapshot.mode == "read" else "")
-            argv = [self.docker, "create", "-i", "--name", name, "--network=none", "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64",
-                    "--memory=256m", "--memory-swap=256m", "--cpus=1", "--user=10001:10001",
-                    "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--mount", mount,
-                    "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
-                    "--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--entrypoint", command[0], image,
-                    *command[1:]]
-            def cleanup():
-                try:
-                    _process([self.docker, "rm", "-f", name], timeout=10, max_output=4096)
-                except SandboxError:
-                    pass
+            return self._run_container(snapshot, command, data)
+
+    def _run_container(self, snapshot: Snapshot, command: list[str], data: bytes = b"", *,
+                       initialize_git: bool = False) -> CommandResult:
+        if self.cancel and self.cancel.is_set():
+            return CommandResult(None, "", "", canceled=True)
+        image = self._image()
+        work = str(snapshot.work)
+        if any(c in work for c in ",\n\r"):
+            raise SandboxError("Путь mount содержит неподдерживаемый символ.")
+        name = "assistant-lab-" + uuid.uuid4().hex
+        mount = f"type=bind,source={work},target=/work" + (",readonly" if snapshot.mode == "read" else "")
+        git_args = []
+        if snapshot.git:
+            metadata = snapshot.directory / "git"
+            _directory_chain(metadata)
+            readonly = ",readonly" if snapshot.mode == "read" and not initialize_git else ""
+            git_args = ["--mount", f"type=bind,source={metadata},target=/snapshot-git{readonly}"]
+            for setting in ("GIT_DIR=/snapshot-git", "GIT_WORK_TREE=/work", "GIT_OPTIONAL_LOCKS=0",
+                            "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/work",
+                            "GIT_AUTHOR_NAME=Mayak", "GIT_AUTHOR_EMAIL=mayak@sandbox.invalid",
+                            "GIT_COMMITTER_NAME=Mayak", "GIT_COMMITTER_EMAIL=mayak@sandbox.invalid"):
+                git_args.extend(["--env", setting])
+        argv = [self.docker, "create", "-i", "--name", name, "--network=none", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64",
+                "--memory=256m", "--memory-swap=256m", "--cpus=1", "--user=10001:10001",
+                "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--mount", mount,
+                *git_args, "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                "--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--entrypoint", command[0], image,
+                *command[1:]]
+        def cleanup():
             try:
-                created = _process(argv, timeout=15, max_output=4096, cancel=self.cancel)
-                if created.exit_code != 0 or created.timed_out or created.output_limited or created.canceled:
-                    raise SandboxError("Docker не создал изолированный контейнер.")
-                return _process([self.docker, "start", "-a", "-i", name], data=data,
-                                timeout=self.timeout, max_output=self.max_output,
-                                cancel=self.cancel, stop=cleanup)
-            finally:
-                cleanup()
+                _process([self.docker, "rm", "-f", name], timeout=10, max_output=4096)
+            except SandboxError:
+                pass
+        try:
+            created = _process(argv, timeout=15, max_output=4096, cancel=self.cancel)
+            if created.exit_code != 0 or created.timed_out or created.output_limited or created.canceled:
+                raise SandboxError("Docker не создал изолированный контейнер.")
+            return _process([self.docker, "start", "-a", "-i", name], data=data,
+                            timeout=self.timeout, max_output=self.max_output,
+                            cancel=self.cancel, stop=cleanup)
+        finally:
+            cleanup()
 
     def shell(self, command: str, *, shell: str = "bash") -> dict:
         if not isinstance(command, str) or not command.strip() or len(command) > 16384 or "\x00" in command:
@@ -658,6 +700,11 @@ class DockerSandbox:
         else:
             raise SandboxError("Поддерживаются только bash и pwsh.")
         result = self._execute(argv)
+        return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
+                **asdict(result)}
+
+    def git_command(self, arguments: list[str]) -> dict:
+        result = self._execute(["git", "--no-pager", "--literal-pathspecs", *arguments])
         return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
                 **asdict(result)}
 

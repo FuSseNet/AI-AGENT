@@ -56,6 +56,7 @@ class ChatPane(Vertical):
         yield Static("", id="title", markup=False)
         yield Transcript()
         yield Static("", id="status", markup=False)
+        yield Static("", id="snapshot", markup=False)
         yield OptionList(id="suggestions")
         yield ChatInput([self.skills], highlighter=CommandHighlight(self.skills, partial=True),
                         placeholder="Сообщение · / навыки", id="message")
