@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .config import ConfigError
 from .providers import LocalChatModel, ModelError
+from .telemetry import span, set_current_attributes
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class GatewayClient(LocalChatModel):
     def _invoke(self, endpoint: str, payload: dict, purpose: str, reserve: int) -> tuple[dict, str, int]:
         self.budget.reserve(reserve)
         request_id = uuid4().hex
+        set_current_attributes(request_id=request_id)
         payload = dict(payload)
         payload["metadata"] = {"task_id": self.task_id, "purpose": purpose, "request_id": request_id}
         start = monotonic()
@@ -135,6 +137,7 @@ class GatewayClient(LocalChatModel):
                       "output_tokens": usage.output_tokens if usage else None,
                       "total_tokens": usage.total_tokens if usage else None,
                       "reserved_tokens": reserve, "usage_known": usage is not None}
+            set_current_attributes(**record)
             if self.recorder:
                 # Accounting must fail closed; never continue with an unrecorded call.
                 try:
@@ -144,6 +147,14 @@ class GatewayClient(LocalChatModel):
 
     def complete_result(self, messages: list[dict], tools: list[dict], *,
                         purpose: str = "generation", max_tokens: int | None = None) -> ModelResult:
+        with span("gateway.request", kind="LLM", attributes={
+                "model": self.model, "purpose": purpose, "task_id": self.task_id}) as trace:
+            result = self._complete_result(messages, tools, purpose=purpose, max_tokens=max_tokens)
+            trace.set_status("completed")
+            return result
+
+    def _complete_result(self, messages: list[dict], tools: list[dict], *,
+                         purpose: str = "generation", max_tokens: int | None = None) -> ModelResult:
         output_limit = self.max_tokens if max_tokens is None else max_tokens
         if type(output_limit) is not int or not 1 <= output_limit <= 16384:
             raise ModelError("Некорректный резерв ответа модели.")
@@ -176,6 +187,14 @@ class GatewayClient(LocalChatModel):
         return self.complete_result(messages, tools).message
 
     def embed(self, texts: list[str], *, model: str, truncate: bool | None = None) -> list[list[float]]:
+        with span("gateway.request", kind="EMBEDDING", attributes={
+                "model": model, "purpose": "embedding", "task_id": self.task_id}) as trace:
+            vectors = self._embed(texts, model=model, truncate=truncate)
+            trace.set(count=len(vectors))
+            trace.set_status("completed")
+            return vectors
+
+    def _embed(self, texts: list[str], *, model: str, truncate: bool | None = None) -> list[list[float]]:
         if (not model or not isinstance(texts, list) or not 1 <= len(texts) <= 64
                 or any(not isinstance(s, str) or not s.strip() or len(s.encode("utf-8")) > 65536 for s in texts)):
             raise ModelError("Для embeddings нужны модель и непустые ограниченные тексты.")

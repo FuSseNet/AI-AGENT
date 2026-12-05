@@ -102,6 +102,56 @@ python scripts/bootstrap_lab.py provision-key
 
 В spend logs отключено хранение prompts/responses; остаются метаданные расхода. Эти настройки не освобождают приложение от собственной политики логирования и хранения истории. [Параметры proxy](https://docs.litellm.ai/docs/proxy/config_settings).
 
+## Локальная трассировка OpenTelemetry + Phoenix
+
+Phoenix запускается отдельно от модели и шлюза. Для него используется третья
+база `phoenix` и отдельная несуперпользовательская роль на существующем
+PostgreSQL. Данные не попадают в базу ассистента или LiteLLM. Версия контейнера
+закреплена: `arizephoenix/phoenix:version-22.1.0-nonroot`.
+
+Для уже подготовленного проекта:
+
+```powershell
+python scripts/bootstrap_lab.py configure-tracing
+python scripts/bootstrap_lab.py provision-tracing-db
+docker compose --env-file deploy/.env -f deploy/compose.yaml --profile tracing config --quiet
+docker compose --env-file deploy/.env -f deploy/compose.yaml --profile tracing up -d phoenix
+```
+
+`configure-tracing` дополняет приватные файлы, не меняет существующие пароли,
+salt, ключи или маршруты моделей и не запускает сервисы. Порт можно задать
+через `--phoenix-port`, имя проекта — через `--project`. Приложение получает:
+
+```dotenv
+ASSISTANT_TRACING_ENABLED=true
+ASSISTANT_OTLP_ENDPOINT=http://127.0.0.1:6006/v1/traces
+ASSISTANT_TRACE_PROJECT=assistant-lab
+```
+
+Пароль и DSN Phoenix находятся только в приватном `deploy/.env`; в профиль
+приложения они не передаются. Установку optional tracing-зависимостей и
+инструментирование приложения описывает документация трассировки.
+
+Initdb-скрипт создаёт Phoenix только на новом пустом volume. Для существующего
+volume нужен `provision-tracing-db`: он создаёт недостающие роль и базу, а
+существующие проверяет без `DROP`, сброса паролей и присвоения чужих объектов.
+Существующая роль должна подтвердить вход сохранённым паролем; при постороннем
+владельце, повышенных правах или неизвестном пароле операция прекращается.
+Команда использует административный пароль только во время bootstrap и
+подавляет сырые ошибки подключения. Не удаляйте volume для этой миграции.
+
+UI и HTTP OTLP collector доступны по `http://127.0.0.1:6006` и `/v1/traces`.
+Профиль рассчитан на локальную машину: порт опубликован только на loopback,
+авторизация Phoenix выключена. Внешние ресурсы и UI-телеметрия отключены;
+LLM-провайдеры, встроенные sandbox backend и MCP Phoenix также выключены.
+Phoenix не получает ключей моделей, Docker socket или исходных проектов.
+Если DSN не настроен, контейнер завершается до запуска вместо перехода на
+SQLite. Самостоятельно включать штатный OTel callback LiteLLM не нужно:
+приложение передаёт только разрешённые метаданные своих запросов к шлюзу.
+
+Основа настроек: [официальный Docker guide](https://arize.com/docs/phoenix/self-hosting/deployment-options/docker),
+[отключение внешних ресурсов](https://github.com/Arize-ai/phoenix/blob/arize-phoenix-v22.1.0/docs/phoenix/self-hosting/security/privacy.mdx).
+
 ## Остановка и данные
 
 ```powershell

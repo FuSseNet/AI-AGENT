@@ -33,6 +33,7 @@ class MemoryTests(unittest.TestCase):
         document, query, repo = Mock(), Mock(), Mock()
         document.embed.return_value = [[1.0, 0.0]]
         query.embed.return_value = [[0.0, 1.0]]
+        repo.search.return_value = []
         memory = MemoryService(None, document, "stable-revision-and-profile", repository=repo,
                                query_embedder=query)
         memory.remember("owner", "note")

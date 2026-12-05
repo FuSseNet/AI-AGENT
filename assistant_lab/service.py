@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
+from contextlib import nullcontext
 
 from .storage import Conversation, PostgresStore, StorageError, Task, _json, checked_text
+from .telemetry import span
 
 
 @dataclass(frozen=True)
@@ -22,11 +24,29 @@ class ExecutionOutcome:
 
 
 class AssistantService:
-    def __init__(self, store: PostgresStore):
+    def __init__(self, store: PostgresStore, *, tracing=None):
         self.store = store
+        self.tracing = tracing
 
-    def new_conversation(self, owner_id: str) -> Conversation:
+    def new_conversation(self, owner_id: str, title: str | None = None) -> Conversation:
+        if title:
+            return self.store.create_conversation(owner_id, title)
         return self.store.create_conversation(owner_id)
+
+    def list_conversations(self, owner_id: str) -> list[dict]:
+        return self.store.list_conversations(owner_id)
+
+    def active_chat_tasks(self, owner_id: str, conversation_id: str):
+        return self.store.active_chat_tasks(owner_id, conversation_id)
+
+    def rename_conversation(self, owner_id: str, conversation_id: str, title: str):
+        self.store.rename_conversation(owner_id, conversation_id, title)
+
+    def conversation_usage(self, owner_id: str, conversation_id: str):
+        return self.store.conversation_usage(owner_id, conversation_id)
+
+    def messages_after(self, owner_id: str, conversation_id: str, cursor: int) -> list[dict]:
+        return self.store.messages_after(owner_id, conversation_id, cursor)
 
     def resume_conversation(self, owner_id: str, conversation_id: str) -> Conversation:
         return self.store.get_conversation(owner_id, conversation_id)
@@ -46,6 +66,14 @@ class AssistantService:
         task = self.store.claim_task(owner_id)
         if task is None:
             return None
+        with self.tracing.activate() if self.tracing else nullcontext():
+            with span("task.lifecycle", attributes={"task_id": task.id, "run_id": task.run_id}) as trace:
+                result = self._perform(task, executor)
+                trace.set(status=result.status)
+                trace.set_status("failed" if result.status == "failed" else "completed")
+                return result
+
+    def _perform(self, task: Task, executor) -> Task:
         try:
             # The executor adds the new user goal to its own model context.
             # Persist it here, but supply only the preceding dialog to avoid a

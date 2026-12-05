@@ -12,6 +12,7 @@ from .gateway import GatewayClient, GatewayEmbedder, TaskBudget
 from .memory import MemoryService
 from .service import AssistantService, ExecutionOutcome
 from .storage import PostgresStore, Task
+from .telemetry import configure_tracing, span, current_ids
 
 
 @dataclass(frozen=True, repr=False)
@@ -100,6 +101,7 @@ class TaskExecutor:
     """Trusted metadata is selected by a channel, never by model tool arguments."""
     def __init__(self, config: RuntimeConfig, store: PostgresStore):
         self.config, self.store = config, store
+        self.tracing = configure_tracing(config.values)
 
     def _memory(self, gateway: GatewayClient) -> MemoryService:
         values = self.config.values
@@ -114,6 +116,22 @@ class TaskExecutor:
                              query_embedder=GatewayEmbedder(gateway, alias, profile=profile, input_type="query"))
 
     def __call__(self, task: Task, history: list[dict]) -> ExecutionOutcome:
+        with self.tracing.activate():
+            kind = task.metadata.get("kind", "chat")
+            if kind not in {"chat", "review", "skill", "sandbox", "memory_add", "memory_find", "workflow"}:
+                kind = "unknown"
+            with span("task.execute", kind="AGENT", attributes={
+                    "task_id": task.id, "run_id": task.run_id, "task_kind": kind}) as trace:
+                result = self._run_task(task, history)
+                trace.set(status=result.status)
+                trace.set_status("failed" if result.status == "failed" else "completed")
+                ids = current_ids()
+                if ids:
+                    result = ExecutionOutcome(result.status, result.text, result.error_code,
+                        {**(result.result if result.result is not None else {"text": result.text}), **ids})
+                return result
+
+    def _run_task(self, task: Task, history: list[dict]) -> ExecutionOutcome:
         if task.metadata.get("kind") == "sandbox":
             from .sandbox import SnapshotManager
             manager = SnapshotManager(self.config.root / "runs" / "sandboxes")
@@ -134,6 +152,10 @@ class TaskExecutor:
 
         gateway = cfg.gateway(task_id=task.id, recorder=record)
         kind = task.metadata.get("kind", "chat")
+        if kind == "workflow":
+            from .workflow_tasks import execute_workflow_task
+            return execute_workflow_task(task, cfg, gateway, log,
+                toolset_wrapper=lambda tools, step: JournaledTools(tools, self.store, task, gateway.budget))
         if kind in {"memory_add", "memory_find"}:
             alias = cfg.values.get("ASSISTANT_EMBEDDING_MODEL")
             if not alias:
@@ -152,16 +174,21 @@ class TaskExecutor:
             return ExecutionOutcome("completed", json.dumps(recalled, ensure_ascii=False), result=recalled)
 
         tools, prompt, report, memory_context = NoTools(), SYSTEM_PROMPT, None, None
-        if kind == "review":
+        if kind in {"review", "skill"}:
             from .skill_tools import SkillToolSet
             from .skills import SkillRegistry, DEFAULT_SKILLS_DIR
             from .tools import FileTools
-            source = Path(task.metadata["project"])
+            from .workflows import validate_project_roots
+            granted = task.metadata.get("project")
+            if not isinstance(granted, str) or not Path(granted).is_absolute():
+                raise ConfigError("Для навыка нужна явно выбранная абсолютная папка проекта.")
+            source = validate_project_roots([Path(granted)])[0]
             report = cfg.root / "runs" / "tasks" / task.id / "report.md"
             report.parent.mkdir(parents=True, exist_ok=True)
             files = FileTools(source, report, project_mode=True,
                               max_total_read_bytes=cfg.number("READ_BUDGET", 4096, 1_048_576))
-            tools = SkillToolSet(files, SkillRegistry(DEFAULT_SKILLS_DIR), log, selected_name="project-review")
+            selected = "project-review" if kind == "review" else task.metadata["skill"]
+            tools = SkillToolSet(files, SkillRegistry(DEFAULT_SKILLS_DIR), log, selected_name=selected)
             prompt = tools.system_prompt
         elif kind == "sandbox":
             from .sandbox import SnapshotManager, DockerSandbox
@@ -231,4 +258,5 @@ class TaskExecutor:
 
 def build_service(config: RuntimeConfig) -> tuple[AssistantService, TaskExecutor]:
     store = config.store()
-    return AssistantService(store), TaskExecutor(config, store)
+    executor = TaskExecutor(config, store)
+    return AssistantService(store, tracing=executor.tracing), executor

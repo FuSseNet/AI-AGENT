@@ -13,6 +13,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .storage import PostgresStore, checked_text
+from .telemetry import span
 
 
 class MemoryError(RuntimeError):
@@ -152,6 +153,13 @@ class MemoryService:
         return _vector(raw[0])
 
     def remember(self, owner_id: str, text: str, source: str = "owner") -> MemoryItem:
+        with span("memory.remember", attributes={"model": self.model_id}) as trace:
+            result = self._remember(owner_id, text, source)
+            trace.set(count=1)
+            trace.set_status("completed")
+            return result
+
+    def _remember(self, owner_id: str, text: str, source: str = "owner") -> MemoryItem:
         owner_id = checked_text(owner_id, "Владелец", 256)
         text = checked_text(text, "Заметка", 16_384)
         source = checked_text(source, "Источник", 2048)
@@ -159,6 +167,13 @@ class MemoryService:
         return self.repository.put(owner_id, text, source, self.model_id, vector)
 
     def recall(self, owner_id: str, query: str, limit: int = 5) -> list[MemoryHit]:
+        with span("memory.recall", kind="RETRIEVER", attributes={"model": self.model_id}) as trace:
+            result = self._recall(owner_id, query, limit)
+            trace.set(count=len(result))
+            trace.set_status("completed")
+            return result
+
+    def _recall(self, owner_id: str, query: str, limit: int = 5) -> list[MemoryHit]:
         owner_id = checked_text(owner_id, "Владелец", 256)
         query = checked_text(query, "Запрос памяти", 8192)
         if type(limit) is not int or not 1 <= limit <= 50:

@@ -11,9 +11,13 @@ dependencies = []
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
+tracing = ["opentelemetry-api>=1.30,<2", "opentelemetry-sdk>=1.30,<2", "opentelemetry-proto>=1.30,<2"]
+tui = ["textual==7.5.0", "psycopg[binary]>=3.2,<4"]
+telegram = ["aiogram==3.34.0", "psycopg[binary]>=3.2,<4"]
 
 [tool.setuptools.packages.find]
 include = ["assistant_lab*"]
 
 [tool.setuptools.package-data]
 assistant_lab = ["skill_library/*/SKILL.md"]
+"assistant_lab.channels.telegram" = ["schema.sql"]

@@ -394,6 +394,113 @@ def provision_key(root: Path, *, request_json=None) -> bool:
     return True
 
 
+def configure_tracing(root: Path, *, phoenix_port: int = 6006,
+                      project: str = "assistant-lab") -> bool:
+    """Enable local OTLP/Phoenix without rotating existing application secrets."""
+    phoenix_port = _port(phoenix_port)
+    if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", project):
+        raise SetupError("Trace project must be a short non-secret identifier.")
+    deploy = root / "deploy"
+    for component in [*reversed(deploy.parents), deploy]:
+        info = component.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise SetupError("Deployment directory must not contain links.")
+    env_path, app_path = deploy / ".env", deploy / "assistant.env"
+    deployment, application = _read_env(env_path), _read_env(app_path)
+    if phoenix_port in {_port(int(deployment.get("ASSISTANT_POSTGRES_PORT", "5434"))),
+                         _port(int(deployment.get("ASSISTANT_GATEWAY_PORT", "4000")))}:
+        raise SetupError("Phoenix needs a different host port from PostgreSQL and the gateway.")
+    password = deployment.get("PHOENIX_DB_PASSWORD") or secrets.token_hex(32)
+    if not re.fullmatch(r"[a-f0-9]{64}", password):
+        raise SetupError("Existing Phoenix credential is not a generated private credential; no rotation performed.")
+    database_url = f"postgresql://phoenix:{password}@postgres:5432/phoenix"
+    if deployment.get("PHOENIX_DATABASE_URL") not in {None, "", database_url}:
+        raise SetupError("Existing Phoenix database URL differs; verify it manually instead of overwriting it.")
+    deployment.update(PHOENIX_DB_PASSWORD=password, PHOENIX_DATABASE_URL=database_url,
+                      ASSISTANT_PHOENIX_PORT=str(phoenix_port))
+    application.update(ASSISTANT_TRACING_ENABLED="true",
+                       ASSISTANT_OTLP_ENDPOINT=f"http://127.0.0.1:{phoenix_port}/v1/traces",
+                       ASSISTANT_TRACE_PROJECT=project)
+    changes = [(env_path, _dump_env(deployment)), (app_path, _dump_env(application))]
+    if any(len(text.encode("utf-8")) > 65_536 for _, text in changes):
+        raise SetupError("Updated private configuration exceeds its size limit; no files changed.")
+    changed = False
+    for path, text in changes:
+        if path.read_text(encoding="utf-8-sig") != text:
+            _replace_private(path, text)
+            changed = True
+    return changed
+
+
+def provision_tracing_db(root: Path, *, connect=None) -> dict:
+    """Provision only the dedicated Phoenix role/database on an existing PG.
+
+    No DROP or password reset. An existing role must authenticate with the
+    saved generated credential, have no elevated attributes/memberships, and
+    own the existing database. Otherwise an operator must reconcile it.
+    """
+    deployment = _read_env(root / "deploy" / ".env")
+    password = deployment.get("PHOENIX_DB_PASSWORD", "")
+    expected_url = f"postgresql://phoenix:{password}@postgres:5432/phoenix"
+    if not re.fullmatch(r"[a-f0-9]{64}", password) or deployment.get("PHOENIX_DATABASE_URL") != expected_url:
+        raise SetupError("Run configure-tracing before provisioning the dedicated database.")
+    admin_password = deployment.get("POSTGRES_PASSWORD", "")
+    if not admin_password:
+        raise SetupError("PostgreSQL bootstrap credential is missing.")
+    port = _port(int(deployment.get("ASSISTANT_POSTGRES_PORT", "5434")))
+    if connect is None:
+        try:
+            import psycopg
+            connect = psycopg.connect
+        except ImportError:
+            raise SetupError("Install the postgres optional dependency before provisioning Phoenix.") from None
+    network = {"host": "127.0.0.1", "port": port, "connect_timeout": 5}
+    created_role = created_database = False
+    try:
+        with connect(**network, dbname="postgres", user="lab_admin", password=admin_password,
+                     autocommit=True) as admin:
+            role = admin.execute("SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,"
+                                 "rolcanlogin,rolinherit FROM pg_roles WHERE rolname='phoenix'").fetchone()
+            database = admin.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='phoenix'").fetchone()
+            if database is not None and (role is None or database[0] != "phoenix"):
+                raise SetupError("Existing Phoenix database has an unexpected owner; no ownership was changed.")
+            if role is not None:
+                if tuple(role) != (False, False, False, False, False, True, False):
+                    raise SetupError("Existing Phoenix role has unexpected privileges; no role was altered.")
+                memberships = admin.execute("SELECT count(*) FROM pg_auth_members WHERE roleid="
+                    "(SELECT oid FROM pg_roles WHERE rolname='phoenix') OR member="
+                    "(SELECT oid FROM pg_roles WHERE rolname='phoenix')").fetchone()[0]
+                if memberships:
+                    raise SetupError("Existing Phoenix role has unexpected memberships; no role was altered.")
+                # template1 supports recovery if an earlier run created the
+                # role but failed before CREATE DATABASE. If CONNECT was
+                # revoked there, fail safely for manual reconciliation.
+                with connect(**network, dbname="phoenix" if database else "template1", user="phoenix",
+                             password=password, autocommit=True) as check:
+                    check.execute("SELECT 1").fetchone()
+            else:
+                # Only a strictly validated 64-character hex token enters this
+                # utility DDL (Postgres does not bind PASSWORD as $1).
+                admin.execute("CREATE ROLE phoenix LOGIN PASSWORD '" + password + "' "
+                              "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT")
+                created_role = True
+            if database is None:
+                admin.execute("CREATE DATABASE phoenix OWNER phoenix")
+                created_database = True
+            admin.execute("REVOKE ALL ON DATABASE phoenix FROM PUBLIC")
+            admin.execute("GRANT CONNECT ON DATABASE phoenix TO phoenix")
+        with connect(**network, dbname="phoenix", user="lab_admin", password=admin_password,
+                     autocommit=True) as admin:
+            admin.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+            admin.execute("ALTER SCHEMA public OWNER TO phoenix")
+            admin.execute("GRANT USAGE,CREATE ON SCHEMA public TO phoenix")
+        return {"created_role": created_role, "created_database": created_database}
+    except SetupError:
+        raise
+    except Exception:
+        raise SetupError("Phoenix database provisioning failed; credentials and raw database errors are suppressed.") from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -415,6 +522,10 @@ def main(argv: list[str] | None = None) -> int:
     auth = embed.add_mutually_exclusive_group()
     auth.add_argument("--api-key-env", help="Name of a process environment variable; never pass a key value")
     auth.add_argument("--use-unsloth-key", action="store_true", help="Explicitly reuse existing private Unsloth backend auth")
+    tracing = sub.add_parser("configure-tracing", help="Enable local Phoenix/OTLP without rotating existing credentials")
+    tracing.add_argument("--phoenix-port", type=int, default=6006)
+    tracing.add_argument("--project", default="assistant-lab")
+    sub.add_parser("provision-tracing-db", help="Create/verify the dedicated Phoenix database on existing PostgreSQL")
     args = parser.parse_args(argv)
     try:
         if args.action == "prepare":
@@ -434,6 +545,13 @@ def main(argv: list[str] | None = None) -> int:
             print("OK: embedding route configured." if changed else "OK: embedding configuration already matches.")
             print("Restart the gateway, then run provision-key to synchronize its existing runtime key.")
             print("No services started; credentials and chat settings were preserved.")
+        elif args.action == "configure-tracing":
+            changed = configure_tracing(ROOT, phoenix_port=args.phoenix_port, project=args.project)
+            print("OK: private tracing configuration created." if changed else "OK: tracing configuration already matches.")
+            print("No services started. Run provision-tracing-db, then Compose with --profile tracing.")
+        elif args.action == "provision-tracing-db":
+            provision_tracing_db(ROOT)
+            print("OK: dedicated Phoenix role/database verified; existing data and credentials preserved.")
         else:
             changed = provision_key(ROOT)
             print("OK: scoped runtime key installed or its allowed model aliases synchronized." if changed else

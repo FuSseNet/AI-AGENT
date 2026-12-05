@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .config import local_base_url
+from .telemetry import inject_headers
 
 
 class ModelError(RuntimeError):
@@ -34,6 +35,7 @@ class LocalChatModel:
 
     def _request(self, endpoint: str, payload: dict | None = None) -> dict:
         headers = {"Accept": "application/json"}
+        headers.update(inject_headers())
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         data = None

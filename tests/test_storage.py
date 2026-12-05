@@ -73,6 +73,20 @@ class StorageBoundaryTests(unittest.TestCase):
                 store.record_usage("owner", str(uuid4()), str(uuid4()), record)
         store.connection.assert_not_called()
 
+    def test_ui_readers_reject_invalid_profile_or_cursor_before_connection(self):
+        store = PostgresStore("postgresql://unused")
+        store.connection = Mock(side_effect=AssertionError("No database expected"))
+        cid = str(uuid4())
+        for reader in (store.active_chat_tasks, store.conversation_usage):
+            with self.assertRaises(StorageError):
+                reader("", cid)
+            with self.assertRaises(StorageError):
+                reader("owner", "invalid-id")
+        for cursor in (-1, True, 0.1, "1", 2**63):
+            with self.assertRaises(StorageError):
+                store.messages_after("owner", cid, cursor)
+        store.connection.assert_not_called()
+
 
 @unittest.skipUnless(os.environ.get("ASSISTANT_TEST_DATABASE_URL"),
                      "Set ASSISTANT_TEST_DATABASE_URL for a disposable PostgreSQL + pgvector database")
@@ -97,6 +111,29 @@ class PostgresIntegrationTests(unittest.TestCase):
             {"role": "user", "content": "Первый вопрос"}, {"role": "assistant", "content": "Ответ"}])
         with self.assertRaises(StorageError):
             other.history("other-owner", conversation.id)
+
+    def test_ui_conversation_readers_titles_pagination_and_scope(self):
+        conversation = self.store.create_conversation(self.owner)
+        task = self.store.submit_task(self.owner, conversation.id, "First goal")
+        self.assertEqual(self.store.list_conversations(self.owner)[0]["title"], "First goal")
+        self.store.rename_conversation(self.owner, conversation.id, "New name")
+        self.assertEqual(self.store.list_conversations(self.owner)[0]["custom_title"], "New name")
+        self.assertEqual(self.store.active_chat_tasks(self.owner, conversation.id)[0]["status"], "queued")
+        self.assertEqual(self.store.conversation_usage(self.owner, conversation.id), {"tokens": 0, "unknown": 0})
+        self.store.append_message(self.owner, conversation.id, "user", "Question")
+        self.store.append_message(self.owner, conversation.id, "assistant", "Answer")
+        first = self.store.messages_after(self.owner, conversation.id, 0)
+        self.assertEqual([r["sequence"] for r in first], [1, 2])
+        self.assertEqual(self.store.messages_after(self.owner, conversation.id, 1)[0]["content"], "Answer")
+        self.assertEqual(self.store.messages_after(self.owner, conversation.id, 2), [])
+        for reader in (self.store.active_chat_tasks, self.store.conversation_usage):
+            with self.assertRaises(StorageError):
+                reader("another-owner", conversation.id)
+        with self.assertRaises(StorageError):
+            self.store.rename_conversation("another-owner", conversation.id, "Hijack")
+        with self.assertRaises(StorageError):
+            self.store.messages_after("another-owner", conversation.id, 0)
+        self.assertEqual(self.store.list_conversations("another-owner"), [])
 
     def test_queue_serializes_conversation_and_records_run_operation_and_usage(self):
         conversation = self.store.create_conversation(self.owner)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -22,6 +23,7 @@ from .skills import SkillError, SkillRegistry
 from .skill_tools import SkillToolSet
 from .tools import FileTools
 from .workflows import WorkflowError, WorkflowRunner, project_comparison_plan, validate_project_roots
+from .telemetry import configure_tracing, span
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +71,24 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    stack, state = ExitStack(), {}
+    try:
+        result = _main(argv, stack, state)
+        if "span" in state:
+            state["span"].set(status="completed" if result == 0 else "failed")
+            state["span"].set_status("completed" if result == 0 else "failed")
+        return result
+    except BaseException:
+        if "span" in state:
+            state["span"].set_status("failed")
+        raise
+    finally:
+        stack.close()
+        if "tracing" in state:
+            state["tracing"].force_flush()
+
+
+def _main(argv, trace_stack, trace_state) -> int:
     arg_parser = parser()
     args = arg_parser.parse_args(argv)
     if args.task and (args.demo or args.check or args.list_skills):
@@ -90,6 +110,10 @@ def main(argv: list[str] | None = None) -> int:
         skill_mode = bool(args.task or args.skill or args.describe_project)
         default_env = ROOT / "deploy" / "assistant.env"
         config = load_env(args.env_file or (default_env if default_env.is_file() else ROOT / ".env"))
+        # Demo retains its no-network contract even with a traced local profile.
+        tracing = configure_tracing({"ASSISTANT_TRACING_ENABLED": "false"} if args.demo else config)
+        trace_state["tracing"] = tracing
+        trace_stack.enter_context(tracing.activate())
         secret = config.get("ASSISTANT_API_KEY", "")
         if any(char in secret for char in "\r\n"):
             raise ConfigError("ASSISTANT_API_KEY не должен содержать переносы строк.")
@@ -135,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
             print("Режим: модель через единый LLM-шлюз.")
 
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+        trace_state["span"] = trace_stack.enter_context(span("task.execute", kind="AGENT", attributes={
+            "task_id": run_id, "run_id": run_id,
+            "task_kind": "workflow" if plan is not None or args.auto_plan else "review"}))
         report_dir = ROOT / "workspace" / "reports" / run_id
         logs_dir = ROOT / "runs"
         _directory(report_dir)

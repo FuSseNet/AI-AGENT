@@ -79,6 +79,18 @@ class SkillRegistryTests(unittest.TestCase):
             with self.subTest(header=header):
                 self.assert_invalid_header(header)
 
+    def test_command_is_metadata_and_must_be_valid_and_unique(self):
+        self.write_skill(raw=b"---\nname: example-skill\ncommand: review\ndescription: Review\n---\nRead only.\n")
+        self.assertEqual(SkillRegistry(self.root).load("example-skill").metadata.command, "review")
+        self.write_skill("second", raw=b"---\nname: second\ncommand: review\ndescription: Review\n---\nRead only.\n")
+        with self.assertRaises(SkillError):
+            SkillRegistry(self.root)
+        (self.root / "second" / "SKILL.md").unlink()
+        (self.root / "second").rmdir()
+        for value in ("../review", "/review", "Review", "review now", "'review'"):
+            with self.subTest(value=value):
+                self.assert_invalid_header(f"name: example-skill\ncommand: {value}\ndescription: Review")
+
     def test_multiline_yaml_collections_and_single_quotes_are_rejected(self):
         descriptions = ("|", ">", "|-", "'Описание'", "[one, two]", "{key: value}")
         for description in descriptions:

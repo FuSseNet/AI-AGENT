@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 
 from .events import EventLog
 from .providers import ModelError
+from .telemetry import span
 
 
 SYSTEM_PROMPT = """Ты персональный ассистент. Выполняй поручение владельца с помощью доступных инструментов.
@@ -139,6 +140,14 @@ class AgentRunner:
 
     def run(self, task: str, *, history: list[dict] | None = None,
             context_data: str | None = None) -> RunResult:
+        with span("agent.run", kind="AGENT") as trace:
+            result = self._run(task, history=history, context_data=context_data)
+            trace.set(status=result.status, steps=result.steps, tool_calls=result.tool_calls)
+            trace.set_status("completed" if result.status == "completed" else "failed")
+            return result
+
+    def _run(self, task: str, *, history: list[dict] | None = None,
+             context_data: str | None = None) -> RunResult:
         steps = 0
         tool_calls = 0
 
@@ -180,9 +189,10 @@ class AgentRunner:
             self.log.emit("model_requested", step=steps)
             self._notify("Обдумываю следующий шаг…")
             try:
-                prepared = self.context_manager.prepare(messages, definitions) if self.context_manager else messages
-                raw = self.model.complete(prepared, definitions)
-                messages = prepared
+                with span("agent.step", attributes={"step": steps}):
+                    prepared = self.context_manager.prepare(messages, definitions) if self.context_manager else messages
+                    raw = self.model.complete(prepared, definitions)
+                    messages = prepared
             except ModelError as error:
                 self.log.emit("model_failed", step=steps, status="failed")
                 return finish("failed", str(error))
@@ -229,7 +239,11 @@ class AgentRunner:
                         else:
                             self._notify("Выполняю инструмент…")
                         try:
-                            result = self.tools.execute(name, arguments)
+                            with span("tool.execute", kind="TOOL", attributes={"tool": logged_name}) as trace:
+                                result = self.tools.execute(name, arguments)
+                                ok = isinstance(result, dict) and result.get("ok") is True
+                                trace.set(ok=ok)
+                                trace.set_status("completed" if ok else "failed")
                         except FatalToolError:
                             return finish("failed", "Исполнение остановлено: результат операции или её учёт требует проверки владельцем.")
                         except Exception:

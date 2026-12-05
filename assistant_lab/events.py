@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Iterable
+from .telemetry import current_ids
 
 
 _METADATA_FIELDS = frozenset(
@@ -71,6 +72,7 @@ class EventLog:
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "event": event_name,
             **self._metadata(fields),
+            **current_ids(),
         }
         line = json.dumps(self._redact(record), ensure_ascii=False, allow_nan=False)
         with self._lock:

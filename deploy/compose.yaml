@@ -16,6 +16,7 @@ services:
       ASSISTANT_DB_NAME: assistant
       ASSISTANT_DB_USER: assistant
       ASSISTANT_DB_PASSWORD: ${ASSISTANT_DB_PASSWORD:?Missing application database password}
+      PHOENIX_DB_PASSWORD: ${PHOENIX_DB_PASSWORD:-}
     ports:
       - "127.0.0.1:${ASSISTANT_POSTGRES_PORT:-5434}:5432"
     volumes:
@@ -83,6 +84,60 @@ services:
     pids_limit: 256
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  phoenix:
+    # Official stable release, optional until configure-tracing is run.
+    # https://github.com/Arize-ai/phoenix/releases/tag/arize-phoenix-v22.1.0
+    image: arizephoenix/phoenix:version-22.1.0-nonroot
+    profiles: [tracing]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Distroless image has Python as its entrypoint. Fail before starting if
+    # configuration is absent; never fall back to Phoenix's default SQLite.
+    command:
+      - -c
+      - "import os,runpy,sys; from urllib.parse import urlsplit; p=urlsplit(os.environ.get('PHOENIX_SQL_DATABASE_URL','')); (p.scheme=='postgresql' and p.hostname=='postgres' and p.port==5432 and p.username=='phoenix' and p.password and p.path=='/phoenix' and not p.query and not p.fragment) or sys.exit('Phoenix requires the configured dedicated PostgreSQL database'); sys.argv=['phoenix.server.main','serve']; runpy.run_module('phoenix.server.main',run_name='__main__')"
+    environment:
+      PHOENIX_SQL_DATABASE_URL: ${PHOENIX_DATABASE_URL:-}
+      PHOENIX_HOST: 0.0.0.0
+      PHOENIX_PORT: "6006"
+      PHOENIX_ENABLE_AUTH: "false"
+      PHOENIX_TELEMETRY_ENABLED: "false"
+      PHOENIX_ALLOW_EXTERNAL_RESOURCES: "false"
+      PHOENIX_ALLOWED_PROVIDERS: NONE
+      PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE
+      PHOENIX_ENABLE_MCP_SERVER: "false"
+      PHOENIX_ENABLE_PROMETHEUS: "false"
+      PHOENIX_MAX_SPANS_QUEUE_SIZE: "2000"
+      PHOENIX_DEFAULT_RETENTION_POLICY_DAYS: "14"
+      PHOENIX_LOGGING_LEVEL: WARNING
+      PHOENIX_DB_LOGGING_LEVEL: WARNING
+      PHOENIX_WORKING_DIR: /tmp/phoenix
+      HOME: /tmp
+    ports:
+      - "127.0.0.1:${ASSISTANT_PHOENIX_PORT:-6006}:6006"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    healthcheck:
+      test: [CMD, /usr/bin/python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6006/readyz', timeout=5).close()"]
+      interval: 10s
+      timeout: 7s
+      retries: 12
+      start_period: 60s
     logging:
       driver: json-file
       options:

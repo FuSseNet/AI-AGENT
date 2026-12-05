@@ -6,6 +6,7 @@ import json
 from math import ceil
 
 from .providers import ModelError
+from .telemetry import span
 
 
 class ContextError(ModelError):
@@ -163,8 +164,9 @@ class ContextManager:
             if not chosen:
                 raise ContextError("Контекст не помещается: нет завершённого блока для безопасного сжатия.")
             try:
-                result = self.gateway.complete_result(self._request(summary, chunk), [],
-                    purpose="compaction", max_tokens=summary_limit)
+                with span("context.compaction", attributes={"count": len(chunk)}):
+                    result = self.gateway.complete_result(self._request(summary, chunk), [],
+                        purpose="compaction", max_tokens=summary_limit)
                 message = result.message
             except ModelError:
                 raise ContextError("Не удалось сжать историю через LLM-шлюз.") from None

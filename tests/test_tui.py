@@ -1,0 +1,140 @@
+"""Keyboard integration test for the optional Textual frontend."""
+import importlib.util
+import asyncio
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+from assistant_lab.service import AssistantService
+from assistant_lab.storage import PostgresStore
+
+
+@unittest.skipUnless(importlib.util.find_spec("textual"), "Requires the TUI extra")
+class MessageParserTests(unittest.TestCase):
+    def test_fences_keep_order_language_and_literal_content(self):
+        from assistant_lab.tui.blocks import CodeBlock, MarkdownBlock
+        from assistant_lab.tui.parser import parse_message
+
+        source = "До\n\n````python\ns = '```'\n````\n\nПосле\n\n~~~diff\n-old\n+new"
+        blocks = parse_message(source)
+        self.assertEqual([type(b) for b in blocks], [MarkdownBlock, CodeBlock, MarkdownBlock, CodeBlock])
+        self.assertEqual(blocks[1], CodeBlock("s = '```'\n", "python"))
+        self.assertEqual(blocks[3].language, "diff")
+        self.assertIn("+new", blocks[3].source)
+
+    def test_nested_fence_stays_inside_quote(self):
+        from assistant_lab.tui.blocks import MarkdownBlock
+        from assistant_lab.tui.parser import parse_message
+
+        blocks = parse_message("> ```python\n> x = 1\n> ```")
+        self.assertEqual(len(blocks), 1)
+        self.assertIsInstance(blocks[0], MarkdownBlock)
+
+
+@unittest.skipUnless(importlib.util.find_spec("textual") and os.getenv("ASSISTANT_TEST_DATABASE_URL"),
+                     "Requires TUI extra and disposable PostgreSQL")
+class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_switch_and_preserve_draft(self):
+        from textual.widgets import Input, RichLog
+        from assistant_lab.tui.app import ChatApp
+
+        store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        store.initialize_schema()
+        owner = "tui-test-" + str(uuid4())
+        self.addCleanup(self.clean, store, owner)
+        project_dir = TemporaryDirectory(prefix="tui-approved-project-")
+        self.addCleanup(project_dir.cleanup)
+        project = Path(project_dir.name)
+        (project / "README.md").write_text("Approved synthetic project\n", encoding="utf-8")
+        service = AssistantService(store)
+        app = ChatApp(service, owner, project=project)
+        async with app.run_test() as pilot:
+            self.assertTrue(app.query_one("#welcome").display)
+            app.telegram.request = AsyncMock(return_value={"linked": False, "running": False,
+                "stopping": False, "url": "https://t.me/demo_bot", "topic": None})
+            await pilot.press("ctrl+p", *"Telegram")
+            await pilot.pause(0.4)
+            await pilot.press("enter")
+            await pilot.pause()
+            app.telegram.request.assert_awaited_with("panel", None)
+            app.telegram.request.return_value.update(running=True, pair_url="https://t.me/demo_bot?start=demo")
+            await pilot.click("#connect")
+            await pilot.pause()
+            self.assertEqual(app.screen.query_one("#tg-link").url, app.telegram.request.return_value["pair_url"])
+            await pilot.press("escape")
+            self.assertEqual(app.sidebar.region.width, 16)
+            self.assertEqual(app.welcome.region.width, 64)
+            await pilot.press("ctrl+n")
+            self.assertEqual(app.sidebar.region.width, 16)
+            self.assertEqual(app.chat.region.width, 64)
+            first = app.current
+            self.assertIsNotNone(first)
+            self.assertEqual(app.sidebar.labels[first], first)
+            await pilot.press("slash")
+            suggestions = app.query_one("#suggestions")
+            self.assertTrue(suggestions.display)
+            self.assertEqual(suggestions.option_count, 3)
+            await pilot.press("r")
+            self.assertEqual(suggestions.option_count, 1)
+            await pilot.press("tab")
+            self.assertEqual(app.query_one("#message", Input).value, "/review ")
+            await pilot.press("h", "i", "enter")
+            submitted = service.list_tasks(owner)[0]
+            self.assertEqual(submitted.goal, "/review hi")
+            self.assertEqual(submitted.metadata["skill"], "project-review")
+            self.assertEqual(submitted.metadata["project"], str(project))
+            await app.sync_view()
+            self.assertIn("В очереди", str(app.query_one("#status").content))
+            task = store.claim_task(owner)
+            await app.sync_view()
+            self.assertIn("Маяк готовит ответ", str(app.query_one("#status").content))
+            store.append_message(owner, first, "user", task.goal)
+            store.finish_task(owner, task.id, "completed", {"text":"ok"}, assistant_text="ok")
+            await app.sync_view()
+            self.assertEqual(app.cursor, 2)
+            self.assertEqual(app.sidebar.labels[first], "/review hi")
+            self.assertGreaterEqual(len(app.query_one(RichLog).lines), 2)
+            for width, sidebar_width in ((120, 24), (60, 14), (80, 16)):
+                await pilot.resize_terminal(width, 24)
+                await pilot.pause()
+                self.assertEqual(app.sidebar.region.width, sidebar_width)
+                self.assertEqual(app.chat.region.width, width - sidebar_width)
+                self.assertEqual(app.query_one(RichLog).max_scroll_x, 0)
+            await pilot.press("ctrl+p", *"переименовать")
+            await pilot.pause(0.4)
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertTrue(app.query_one("#name").has_focus)
+            await pilot.press("a", "enter")
+            self.assertEqual(app.sidebar.labels[first], "a")
+            await pilot.press("d", "ctrl+n")
+            self.assertNotEqual(app.current, first)
+            await pilot.press("ctrl+l")
+            self.assertTrue(app.query_one("#welcome").display)
+            await pilot.press("end", "enter")
+            self.assertEqual(app.current, first)
+            self.assertEqual(app.query_one("#message", Input).value, "d")
+
+        async with ChatApp(service, owner, mock=True).run_test() as pilot:
+            await pilot.press("ctrl+n", "h", "i", "enter")
+            cid = pilot.app.current
+            async with asyncio.timeout(10):
+                while len(service.history(owner, cid)) < 2:
+                    await asyncio.sleep(0.2)
+            self.assertIn("без LLM", service.history(owner, cid)[1]["content"])
+            await pilot.app.sync_view()
+            lines = pilot.app.query_one(RichLog).lines
+            rendered = "\n".join(line.text for line in lines)
+            self.assertIn("def flash(count: int)", rendered)
+            self.assertNotIn("```", rendered)
+            definition = next(line for line in lines if "def flash" in line.text)
+            self.assertGreater(len({s.style.color for s in definition if s.style and s.style.color}), 1)
+
+    @staticmethod
+    def clean(store, owner):
+        with store.connection() as conn:
+            for table in ("messages", "runs", "tasks", "conversations"):
+                conn.execute(f"DELETE FROM assistant_lab.{table} WHERE owner_id=%s", (owner,))

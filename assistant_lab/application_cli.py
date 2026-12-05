@@ -6,10 +6,59 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import sys
+import time
+from threading import Event, Thread
 
-from .config import ConfigError
+from .config import ConfigError, load_env
+from .service import AssistantService
 from .runtime import RuntimeConfig, build_service
-from .storage import StorageError
+from .storage import PostgresStore, StorageError
+from .workflows import WorkflowError
+
+
+def interactive_chat(service, owner, conversation):
+    cursor = 0
+    stopped = Event()
+    roles = {"user": "Вы", "assistant": "Ассистент"}
+
+    def refresh():
+        nonlocal cursor
+        while not stopped.is_set():
+            rows = service.store.messages_after(owner, conversation, cursor)
+            for row in rows:
+                if row["role"] in roles and row["content"]:
+                    print(f"{roles[row['role']]}: {row['content']}", flush=True)
+                cursor = row["sequence"]
+            if len(rows) < 100:
+                return
+
+    def watch():
+        while not stopped.wait(0.6):
+            try:
+                refresh()
+            except StorageError:
+                print("История временно недоступна. Повтор через 3 секунды.", file=sys.stderr)
+                stopped.wait(3)
+
+    refresh()
+    print("Введите сообщение и нажмите Enter. Для выхода введите /exit.", flush=True)
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        while True:
+            try:
+                line = input().strip()
+            except EOFError:
+                break
+            if line == "/exit":
+                break
+            if line:
+                task = service.submit(owner, conversation, line, {"kind": "chat"})
+                print(f"Принято: {task.id}", flush=True)
+    finally:
+        stopped.set()
+        watcher.join()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -20,18 +69,27 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("db-init")
     sub.add_parser("session-new")
+    chat = sub.add_parser("chat", help="Писать и читать сообщения в одном терминале")
+    chat.add_argument("conversation")
     history = sub.add_parser("history")
     history.add_argument("conversation")
+    history.add_argument("--follow", action="store_true")
     submit = sub.add_parser("submit")
     submit.add_argument("conversation")
     submit.add_argument("goal")
+    submit.add_argument("--project", type=Path, action="append",
+                        help="Разрешённый проект; повторять для workflow")
     mode = submit.add_mutually_exclusive_group()
-    mode.add_argument("--project", type=Path, help="Только чтение проекта и отдельный отчёт")
+    mode.add_argument("--auto-plan", action="store_true", help="Построить и выполнить план скиллов через очередь")
+    mode.add_argument("--compare-projects", action="store_true", help="Обзоры 2–4 проектов и сравнение через очередь")
     mode.add_argument("--snapshot", help="ID заранее отобранной рабочей копии")
     mode.add_argument("--remember", action="store_true", help="Явно сохранить заметку через embeddings")
     mode.add_argument("--recall", action="store_true", help="Найти заметки по смыслу")
     worker = sub.add_parser("worker")
-    worker.add_argument("--once", action="store_true", required=True, help="Обработать одну задачу и выйти")
+    cadence = worker.add_mutually_exclusive_group(required=True)
+    cadence.add_argument("--once", action="store_true", help="Обработать одну задачу и выйти")
+    cadence.add_argument("--loop", action="store_true", help="Ожидать и выполнять поручения")
+    worker.add_argument("--smoke", action="store_true", help="Фиксированный ответ для отдельного владельца telegram-smoke")
     sub.add_parser("tasks")
     get = sub.add_parser("task")
     get.add_argument("task_id")
@@ -43,30 +101,64 @@ def main(argv: list[str] | None = None) -> int:
     dashboard.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
     try:
-        cfg = RuntimeConfig.read(args.root, args.env_file)
-        service, executor = build_service(cfg)
-        store = service.store
+        if args.action == "worker" and not args.smoke:
+            cfg = RuntimeConfig.read(args.root, args.env_file)
+            service, executor = build_service(cfg)
+            store = service.store
+        else:
+            values = load_env(args.env_file or args.root / "deploy" / "assistant.env")
+            store = PostgresStore(values.get("ASSISTANT_DATABASE_URL", ""))
+            service = AssistantService(store)
         if args.action == "db-init":
             store.initialize_schema()
             output = {"ok": True, "schema_version": 1}
         elif args.action == "session-new":
             output = asdict(service.new_conversation(args.owner))
+        elif args.action == "chat":
+            return interactive_chat(service, args.owner, args.conversation)
         elif args.action == "history":
+            if args.follow:
+                cursor = 0
+                while True:
+                    rows = store.messages_after(args.owner, args.conversation, cursor)
+                    for row in rows:
+                        print(json.dumps(row, ensure_ascii=False), flush=True)
+                        cursor = row["sequence"]
+                    if not rows:
+                        time.sleep(1)
             output = service.history(args.owner, args.conversation)
         elif args.action == "submit":
             metadata = {"kind": "chat"}
-            if args.project is not None:
+            if args.project and (args.snapshot or args.remember or args.recall):
+                raise ConfigError("--project используется для обзора или workflow.")
+            if args.auto_plan or args.compare_projects:
+                from .workflow_tasks import workflow_metadata
+                if args.auto_plan and len(args.goal) > 16_384:
+                    raise ConfigError("Поручение планировщика ограничено 16384 символами.")
+                metadata = workflow_metadata(args.project or [], "auto_plan" if args.auto_plan else "compare_projects")
+            elif args.project is not None:
                 from .workflows import validate_project_roots
-                source = validate_project_roots([args.project])[0]
+                if len(args.project) != 1:
+                    raise ConfigError("Для одного обзора нужен один --project; для цепочки укажи --auto-plan или --compare-projects.")
+                source = validate_project_roots(args.project)[0]
                 metadata = {"kind": "review", "project": str(source)}
             elif args.snapshot:
                 from .sandbox import SnapshotManager
-                SnapshotManager(cfg.root / "runs" / "sandboxes").load(args.snapshot)
+                SnapshotManager(args.root.absolute() / "runs" / "sandboxes").load(args.snapshot)
                 metadata = {"kind": "sandbox", "snapshot_id": args.snapshot}
             elif args.remember or args.recall:
                 metadata = {"kind": "memory_add" if args.remember else "memory_find"}
             output = asdict(service.submit(args.owner, args.conversation, args.goal, metadata))
         elif args.action == "worker":
+            if args.smoke:
+                if args.owner != "telegram-smoke":
+                    raise ConfigError("Для --smoke укажите --owner telegram-smoke.")
+                def executor(task, history):
+                    return "Получено (тест без LLM)."
+            if args.loop:
+                while True:
+                    if service.tick(executor, owner_id=args.owner) is None:
+                        time.sleep(1)
             task = service.tick(executor, owner_id=args.owner)
             output = asdict(task) if task else {"status": "idle"}
         elif args.action == "tasks":
@@ -84,12 +176,18 @@ def main(argv: list[str] | None = None) -> int:
             output = store.usage(args.owner, args.task_id)
         print(json.dumps(output, ensure_ascii=False, default=str, indent=2))
         return 0
-    except (ConfigError, StorageError) as error:
+    except KeyboardInterrupt:
+        return 130
+    except (ConfigError, StorageError, WorkflowError) as error:
         print(str(error), file=sys.stderr)
         return 2
     except Exception:
         print("Операция не выполнена. Проверьте конфигурацию и журнал задачи; подробности с данными скрыты.", file=sys.stderr)
         return 2
+    finally:
+        # A one-shot CLI must flush finished spans before its process exits.
+        if "executor" in locals() and hasattr(executor, "tracing"):
+            executor.tracing.force_flush()
 
 
 if __name__ == "__main__":

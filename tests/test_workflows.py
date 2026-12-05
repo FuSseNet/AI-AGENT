@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from assistant_lab.events import EventLog
+from assistant_lab.agent import FatalToolError
 from assistant_lab.providers import ModelError
 from assistant_lab.skills import SkillRegistry
 from assistant_lab.workflows import WorkflowError, WorkflowRunner, WorkflowStep
@@ -181,6 +182,71 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.stages[0].result.status, "failed")
         self.assertEqual(len(model.observed), 1)
         self.assertFalse((self.output / "review-b" / "report.md").exists())
+
+    def test_application_wrapper_observes_each_stage_without_changing_skill_prompt(self):
+        wrapped, calls = [], []
+
+        class RecordedTools:
+            # Deliberately no system_prompt attribute: the runner retains the
+            # original selected skill, rather than asking a wrapper for policy.
+            def __init__(self, tools, step):
+                self.tools, self.step = tools, step
+
+            @property
+            def definitions(self):
+                return self.tools.definitions
+
+            def execute(self, name, arguments):
+                calls.append((self.step.step_id, name))
+                return self.tools.execute(name, arguments)
+
+        def wrap(tools, step):
+            wrapped.append((step.step_id, tools.selected_name))
+            return RecordedTools(tools, step)
+
+        model = ScriptedModel(stage_script("Обзор A.") + stage_script("Обзор B.")
+                              + stage_script("Сравнение.", ("review-a.md", "review-b.md")))
+        result = self.runner(model, toolset_wrapper=wrap).run(self.plan())
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(wrapped, [("review-a", "project-review"), ("review-b", "project-review"),
+                                   ("comparison", "compare-documents")])
+        self.assertEqual(len(calls), result.tool_calls)
+        self.assertEqual({step for step, _ in calls}, {"review-a", "review-b", "comparison"})
+        self.assertIn("REVIEW_SKILL_BODY_MARKER", model.observed[0]["messages"][0]["content"])
+        self.assertIn("COMPARE_SKILL_BODY_MARKER", model.observed[8]["messages"][0]["content"])
+        self.assertEqual(result.stages[-1].read_paths, ("review-a.md", "review-b.md"))
+
+    def test_invalid_wrapper_result_fails_before_model_and_later_stages(self):
+        model = ScriptedModel([])
+        result = self.runner(model, toolset_wrapper=lambda tools, step: None).run(self.plan())
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(len(result.stages), 1)
+        self.assertEqual(model.observed, [])
+        self.assertFalse((self.output / "review-b").exists())
+        self.assertFalse((self.output / "review-a" / "report.md").exists())
+
+    def test_fatal_wrapper_outcome_halts_before_another_tool_or_stage(self):
+        calls = []
+
+        class UnconfirmedTools:
+            def __init__(self, tools):
+                self.definitions = tools.definitions
+
+            def execute(self, name, arguments):
+                calls.append(name)
+                raise FatalToolError("Accounting outcome requires reconciliation")
+
+        model = ScriptedModel(stage_script("Не подтверждён.") + stage_script("Не выполнять."))
+        result = self.runner(model, toolset_wrapper=lambda tools, step: UnconfirmedTools(tools)).run(self.plan())
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(len(result.stages), 1)
+        self.assertEqual(calls, ["list_files"])
+        self.assertEqual(len(model.observed), 1)
+        self.assertFalse((self.output / "review-b").exists())
+
+    def test_non_callable_wrapper_is_rejected_at_construction(self):
+        with self.assertRaises(WorkflowError):
+            self.runner(ScriptedModel([]), toolset_wrapper={})
 
     def test_saved_report_does_not_turn_subsequent_model_failure_into_workflow_success(self):
         first = stage_script("Сохранённый промежуточный отчёт.")[:3]
