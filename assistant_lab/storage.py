@@ -105,6 +105,7 @@ _DDL = (
     """CREATE TABLE IF NOT EXISTS assistant_lab.conversations (
            id uuid PRIMARY KEY, owner_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
            next_sequence bigint NOT NULL DEFAULT 0, UNIQUE(id, owner_id))""",
+    "ALTER TABLE assistant_lab.conversations ADD COLUMN IF NOT EXISTS title text",
     """CREATE TABLE IF NOT EXISTS assistant_lab.tasks (
            id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
            goal text NOT NULL, status text NOT NULL CHECK(status IN
@@ -178,11 +179,58 @@ class PostgresStore:
                 raise StorageError("Версия схемы не поддерживается этим приложением.")
             conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(1) ON CONFLICT DO NOTHING")
 
-    def create_conversation(self, owner_id: str) -> Conversation:
+    def list_conversations(self, owner_id: str) -> list[dict]:
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT c.id::text, c.title AS custom_title, coalesce(c.title,
+                       nullif(split_part(replace(coalesce(first_message.content,first_task.goal),chr(13),chr(10)),chr(10),1),''),
+                       c.id::text) AS title,
+                       latest.status, latest.error_code, CASE WHEN latest.status='queued' THEN left(latest.goal,120) END AS pending
+                FROM assistant_lab.conversations c
+                LEFT JOIN LATERAL (SELECT content FROM assistant_lab.messages WHERE conversation_id=c.id
+                    AND role='user' ORDER BY sequence LIMIT 1) first_message ON true
+                LEFT JOIN LATERAL (SELECT goal FROM assistant_lab.tasks WHERE conversation_id=c.id
+                    ORDER BY created_at,id LIMIT 1) first_task ON true
+                LEFT JOIN LATERAL (SELECT status, updated_at, error_code, goal FROM assistant_lab.tasks WHERE conversation_id=c.id
+                    ORDER BY created_at DESC,id DESC LIMIT 1) latest ON true
+                WHERE c.owner_id=%s ORDER BY coalesce(latest.updated_at,c.created_at) DESC,c.id
+            """, (_owner(owner_id),)).fetchall()
+
+    def rename_conversation(self, owner_id: str, conversation_id: str, title: str):
+        with self.connection() as conn:
+            self._get_conversation(conn, owner_id, checked_id(conversation_id), lock=True)
+            conn.execute("UPDATE assistant_lab.conversations SET title=%s WHERE id=%s",
+                         (checked_text(title, "Название", 256), conversation_id))
+
+    def active_chat_tasks(self, owner_id: str, conversation_id: str) -> list[dict]:
+        with self.connection() as conn:
+            return conn.execute("""SELECT status, left(goal,80) AS goal, count(*) OVER() AS total
+                FROM assistant_lab.tasks WHERE owner_id=%s AND conversation_id=%s AND status IN ('running','queued')
+                ORDER BY (status='running') DESC,created_at,id LIMIT 3""",
+                                (owner_id, checked_id(conversation_id))).fetchall()
+
+    def conversation_usage(self, owner_id: str, conversation_id: str):
+        with self.connection() as conn:
+            return conn.execute("""SELECT coalesce(sum((u.record->>'total_tokens')::bigint),0) AS tokens,
+                count(*) FILTER (WHERE u.record->>'total_tokens' IS NULL) AS unknown
+                FROM assistant_lab.model_usage u JOIN assistant_lab.tasks t ON t.id=u.task_id
+                WHERE t.owner_id=%s AND t.conversation_id=%s""", (owner_id, checked_id(conversation_id))).fetchone()
+
+    def messages_after(self, owner_id: str, conversation_id: str, cursor: int) -> list[dict]:
+        with self.connection() as conn:
+            self._get_conversation(conn, owner_id, checked_id(conversation_id))
+            return conn.execute("""SELECT sequence,role,content FROM assistant_lab.messages
+                WHERE conversation_id=%s AND owner_id=%s AND sequence>%s
+                ORDER BY sequence LIMIT 100""", (conversation_id, owner_id, cursor)).fetchall()
+
+    def create_conversation(self, owner_id: str, title: str | None = None) -> Conversation:
         owner_id = _owner(owner_id)
         with self.connection() as conn:
             row = conn.execute("INSERT INTO assistant_lab.conversations(id,owner_id) VALUES(%s::uuid,%s) RETURNING *",
                                (str(uuid4()), owner_id)).fetchone()
+            if title:
+                conn.execute("UPDATE assistant_lab.conversations SET title=%s WHERE id=%s",
+                             (checked_text(title, "Название", 256), row["id"]))
             return _conversation(row)
 
     @staticmethod

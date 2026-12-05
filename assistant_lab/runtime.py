@@ -152,7 +152,7 @@ class TaskExecutor:
             return ExecutionOutcome("completed", json.dumps(recalled, ensure_ascii=False), result=recalled)
 
         tools, prompt, report, memory_context = NoTools(), SYSTEM_PROMPT, None, None
-        if kind == "review":
+        if kind in {"review", "skill"}:
             from .skill_tools import SkillToolSet
             from .skills import SkillRegistry, DEFAULT_SKILLS_DIR
             from .tools import FileTools
@@ -161,7 +161,8 @@ class TaskExecutor:
             report.parent.mkdir(parents=True, exist_ok=True)
             files = FileTools(source, report, project_mode=True,
                               max_total_read_bytes=cfg.number("READ_BUDGET", 4096, 1_048_576))
-            tools = SkillToolSet(files, SkillRegistry(DEFAULT_SKILLS_DIR), log, selected_name="project-review")
+            selected = "project-review" if kind == "review" else task.metadata["skill"]
+            tools = SkillToolSet(files, SkillRegistry(DEFAULT_SKILLS_DIR), log, selected_name=selected)
             prompt = tools.system_prompt
         elif kind == "sandbox":
             from .sandbox import SnapshotManager, DockerSandbox

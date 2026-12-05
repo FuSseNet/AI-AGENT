@@ -25,8 +25,25 @@ class AssistantService:
     def __init__(self, store: PostgresStore):
         self.store = store
 
-    def new_conversation(self, owner_id: str) -> Conversation:
+    def new_conversation(self, owner_id: str, title: str | None = None) -> Conversation:
+        if title:
+            return self.store.create_conversation(owner_id, title)
         return self.store.create_conversation(owner_id)
+
+    def list_conversations(self, owner_id: str) -> list[dict]:
+        return self.store.list_conversations(owner_id)
+
+    def active_chat_tasks(self, owner_id: str, conversation_id: str):
+        return self.store.active_chat_tasks(owner_id, conversation_id)
+
+    def rename_conversation(self, owner_id: str, conversation_id: str, title: str):
+        self.store.rename_conversation(owner_id, conversation_id, title)
+
+    def conversation_usage(self, owner_id: str, conversation_id: str):
+        return self.store.conversation_usage(owner_id, conversation_id)
+
+    def messages_after(self, owner_id: str, conversation_id: str, cursor: int) -> list[dict]:
+        return self.store.messages_after(owner_id, conversation_id, cursor)
 
     def resume_conversation(self, owner_id: str, conversation_id: str) -> Conversation:
         return self.store.get_conversation(owner_id, conversation_id)

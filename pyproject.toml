@@ -11,6 +11,7 @@ dependencies = []
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
+tui = ["textual==7.5.0", "psycopg[binary]>=3.2,<4"]
 
 [tool.setuptools.packages.find]
 include = ["assistant_lab*"]
