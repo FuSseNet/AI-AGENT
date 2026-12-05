@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .config import local_base_url
+from .telemetry import inject_headers
 
 
 class ModelError(RuntimeError):
@@ -34,6 +35,7 @@ class LocalChatModel:
 
     def _request(self, endpoint: str, payload: dict | None = None) -> dict:
         headers = {"Accept": "application/json"}
+        headers.update(inject_headers())
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         data = None
@@ -79,28 +81,7 @@ class LocalChatModel:
                 if isinstance(item, dict) and isinstance(item.get("id"), str)]
 
     def complete(self, messages: list[dict], tools: list[dict]) -> dict:
-        result = self._request("/chat/completions", {
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
-            "max_tokens": self.max_tokens,
-            "stream": False,
-        })
-        choices = result.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ModelError("API не вернул choices[0]. Проверьте загруженную модель.")
-        choice = choices[0]
-        if choice.get("finish_reason") in {"length", "content_filter"}:
-            raise ModelError("Ответ модели прерван. Проверьте лимит токенов и настройки модели.")
-        message = choice.get("message")
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            raise ModelError("API не вернул сообщение assistant.")
-        # Не пересылаем серверные поля, которые не относятся к истории диалога.
-        clean = {"role": "assistant", "content": message.get("content")}
-        if message.get("tool_calls") is not None:
-            clean["tool_calls"] = message["tool_calls"]
-        return clean
+        raise ModelError("Прямые вызовы модели отключены. Используйте GatewayClient с ключом шлюза.")
 
 
 class DemoModel:

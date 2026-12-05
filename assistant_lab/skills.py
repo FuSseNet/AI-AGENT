@@ -30,6 +30,7 @@ class SkillError(ValueError):
 class SkillMetadata:
     name: str
     description: str
+    command: str | None = None
 
 
 @dataclass(frozen=True)
@@ -105,15 +106,15 @@ def _parse_skill(data: bytes, directory_name: str) -> Skill:
         if match is None:
             raise SkillError("Заголовок навыка должен содержать только однострочные поля.")
         key, value = match.groups()
-        if key not in {"name", "description"}:
-            raise SkillError("В заголовке навыка разрешены только name и description.")
+        if key not in {"name", "description", "command"}:
+            raise SkillError("В заголовке навыка разрешены name, description и command.")
         if key in values:
             raise SkillError("Поля заголовка навыка не должны повторяться.")
         value = value.strip()
         if not value:
             raise SkillError("Поля заголовка навыка не должны быть пустыми.")
         values[key] = value
-    if closing_index is None or set(values) != {"name", "description"}:
+    if closing_index is None or not {"name", "description"} <= values.keys():
         raise SkillError("В навыке нужны поля name, description и закрывающая строка ---.")
     if not _valid_name(values["name"]) or values["name"] != directory_name:
         raise SkillError("Имя навыка должно совпадать с папкой и иметь формат kebab-case до 64 символов.")
@@ -121,7 +122,10 @@ def _parse_skill(data: bytes, directory_name: str) -> Skill:
     instructions = "".join(lines[closing_index + 1:]).strip()
     if not instructions:
         raise SkillError("Навык должен содержать непустые инструкции после заголовка.")
-    return Skill(SkillMetadata(values["name"], description), instructions)
+    command = values.get("command")
+    if command is not None and not _valid_name(command):
+        raise SkillError("Команда навыка должна иметь формат kebab-case.")
+    return Skill(SkillMetadata(values["name"], description, command), instructions)
 
 
 class SkillRegistry:
@@ -138,6 +142,9 @@ class SkillRegistry:
             raise SkillError("Неверный каталог библиотеки навыков.") from None
         try:
             self._skills = self._discover()
+            commands = {s.metadata.command or s.metadata.name for s in self._skills.values()}
+            if len(commands) != len(self._skills):
+                raise SkillError("Команды навыков должны быть уникальными.")
         except SkillError:
             raise
         except OSError:

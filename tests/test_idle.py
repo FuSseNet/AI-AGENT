@@ -140,9 +140,32 @@ class IdleTests(unittest.TestCase):
         self.assertEqual((broken / "view.json").read_text(), "bad")
         self.assertFalse((self.catalog / "completed").exists())
 
+    def test_watch_uses_separate_gateway_budgets_and_logs_for_each_view(self):
+        env = self.root / ".env"
+        env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n"
+                       "ASSISTANT_API_KEY=fixture-key\nASSISTANT_TASK_MAX_REQUESTS=3\n", encoding="utf-8")
+        scripted = IdleDemoModel()
+        run_ids = []
+
+        def respond(request, timeout):
+            payload = json.loads(request.data)
+            run_ids.append(payload["metadata"]["task_id"])
+            reply = scripted.complete(payload["messages"], payload["tools"])
+            return io.BytesIO(json.dumps({"choices": [{"message": reply}]}).encode())
+
+        with patch("urllib.request.OpenerDirector.open", side_effect=respond), patch("assistant_lab.idle.time.sleep"):
+            self.assertEqual(main(["--idle", "--idle-interval", "1", "--env-file", str(env)]), 0)
+        self.assertEqual(len(set(run_ids)), len(BACKLOG))
+        for run_id in set(run_ids):
+            self.assertEqual(run_ids.count(run_id), 3)
+            log = (self.root / "runs" / f"{run_id}.jsonl").read_text(encoding="utf-8")
+            events = (json.loads(line) for line in log.splitlines())
+            requests = [event for event in events if event["event"] == "gateway_request"]
+            self.assertEqual([event["task_id"] for event in requests], [run_id] * 3)
+
     def test_api_path_can_choose_a_nonfirst_task(self):
         env = self.root / ".env"
-        env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n", encoding="utf-8")
+        env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=fixture-key\nASSISTANT_MODEL=test\n", encoding="utf-8")
         calls = [IdleDemoModel._call("b", "list_work"),
                  IdleDemoModel._call("v", "propose_view", name="by-subject", status="all",
                                      sort_by="subject", descending=False),

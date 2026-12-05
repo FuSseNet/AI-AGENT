@@ -9,12 +9,15 @@ from pathlib import Path
 import re
 import threading
 from typing import Iterable
+from .telemetry import current_ids
 
 
 _METADATA_FIELDS = frozenset(
     {
         "status", "step", "steps", "tool", "tool_name", "tool_calls", "ok",
         "bytes", "count", "input_bytes", "output_bytes", "duration_ms", "metadata", "skill", "stage",
+        "task_id", "run_id", "request_id", "model", "purpose", "input_tokens", "output_tokens",
+        "total_tokens", "reserved_tokens", "usage_known", "trace_id", "span_id",
     }
 )
 _EVENT_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
@@ -69,6 +72,7 @@ class EventLog:
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "event": event_name,
             **self._metadata(fields),
+            **current_ids(),
         }
         line = json.dumps(self._redact(record), ensure_ascii=False, allow_nan=False)
         with self._lock:

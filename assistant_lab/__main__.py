@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -14,13 +15,15 @@ from uuid import uuid4
 from .activity import ActivityBusy, activity, ensure_directory
 from .config import ConfigError, load_env, positive_int
 from .events import EventLog
+from .gateway import GatewayClient, PurposeChatModel, TaskBudget
 from .idle import IdleDemoModel, run_idle
-from .owner import run_assignment
+from .owner import prepare_context, run_assignment
 from .planner import ModelPlanner, PlanningError
-from .providers import DemoModel, LocalChatModel, ModelError
+from .providers import DemoModel, ModelError
 from .skills import SkillError, SkillRegistry
 from .task_queue import DEMO_TASK, STATES, TaskQueue
 from .task_tools import TaskTools
+from .telemetry import configure_tracing, span
 from .workflows import WorkflowError, WorkflowRunner, project_comparison_plan, validate_project_roots
 
 
@@ -59,24 +62,25 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--project", type=Path, action="append",
                         help="Разрешённая папка; для --auto-plan и --compare-projects можно повторять")
     result.add_argument("--source", default="README.md", help="Исходный файл для стандартного поручения")
-    result.add_argument("--env-file", type=Path, default=ROOT / ".env", help="Файл настроек")
-    result.add_argument("--base-url", help="Локальный адрес API, включая /v1")
+    result.add_argument("--env-file", type=Path, help="Файл настроек (по умолчанию deploy/assistant.env)")
+    result.add_argument("--base-url", help="Локальный адрес LLM-шлюза, включая /v1")
     result.add_argument("--model", help="Точное имя модели из локального API")
-    result.add_argument("--max-steps", help="Максимум запросов к модели (по умолчанию 8)")
-    result.add_argument("--max-tool-calls", help="Максимум вызовов инструментов (по умолчанию 8)")
-    result.add_argument("--read-budget", help="Общий бюджет чтения для скиллов, байты (по умолчанию 16384)")
+    result.add_argument("--max-steps", help="Максимум запросов к модели на этап (по умолчанию 8)")
+    result.add_argument("--max-tool-calls", help="Максимум вызовов инструментов на этап (по умолчанию 8)")
+    result.add_argument("--read-budget", help="Бюджет чтения исходников на этап, байты (по умолчанию 16384)")
     result.add_argument("--timeout", help="Таймаут HTTP-запроса в секундах (по умолчанию 60)")
     return result
 
 
-def run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget, secret) -> int:
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+def run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget, secret,
+                 run_id, context_tokens) -> int:
     report_dir = ROOT / "workspace" / "reports" / run_id
     logs_dir = ROOT / "runs"
     ensure_directory(report_dir)
     ensure_directory(logs_dir)
     log_path = logs_dir / f"{run_id}.jsonl"
     log = EventLog(log_path, secrets=[secret] if secret else [])
+    context = prepare_context(model, run_id, log, context_tokens)
     planning_requests = 0
     registry = None
     if args.auto_plan:
@@ -84,7 +88,8 @@ def run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget,
         print("Планирование той же локальной моделью. Разрешённые папки:")
         for index, project in enumerate(projects, 1):
             print(f"  project-{index}: {project}")
-        proposed = ModelPlanner(model, registry, log).plan(args.task, projects)
+        planning_model = PurposeChatModel(model, "planning", context)
+        proposed = ModelPlanner(planning_model, registry, log).plan(args.task, projects)
         planning_requests = proposed.requests
         print(f"Запросов к модели на планирование: {planning_requests}.")
         if proposed.status != "ready":
@@ -116,7 +121,7 @@ def run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget,
             print(f"  {step.step_id}: {step.project_dir}")
     outcome = WorkflowRunner(model, registry or SkillRegistry(), log, report_dir, max_steps=max_steps,
                              max_tool_calls=max_calls, read_budget=read_budget,
-                             on_event=print).run(plan)
+                             on_event=print, context_manager=context).run(plan)
     print("\n" + outcome.final_text)
     print(f"Всего запросов к модели: {outcome.steps + planning_requests}; "
           f"вызовов инструментов: {outcome.tool_calls}.")
@@ -140,6 +145,24 @@ def run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget,
 
 
 def main(argv: list[str] | None = None) -> int:
+    stack, state = ExitStack(), {}
+    try:
+        result = _main(argv, stack, state)
+        if "span" in state:
+            state["span"].set(status="completed" if result == 0 else "failed")
+            state["span"].set_status("completed" if result == 0 else "failed")
+        return result
+    except BaseException:
+        if "span" in state:
+            state["span"].set_status("failed")
+        raise
+    finally:
+        stack.close()
+        if "tracing" in state:
+            state["tracing"].force_flush()
+
+
+def _main(argv, trace_stack, trace_state) -> int:
     arg_parser = parser()
     args = arg_parser.parse_args(argv)
     search_demo = args.demo_search is not None
@@ -199,7 +222,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.auto_plan:
             projects = list(validate_project_roots(projects))
         skill_mode = bool(args.task or args.skill or args.describe_project or search_demo)
-        config = load_env(args.env_file)
+        demo = args.demo or search_demo or args.demo_idle
+        default_env = ROOT / "deploy" / "assistant.env"
+        config = load_env(args.env_file or (default_env if default_env.is_file() else ROOT / ".env"))
+        # Demo retains its no-network contract even with a traced local profile.
+        tracing = configure_tracing({"ASSISTANT_TRACING_ENABLED": "false"} if demo else config)
+        trace_state["tracing"] = tracing
+        trace_stack.enter_context(tracing.activate())
         secret = config.get("ASSISTANT_API_KEY", "")
         if any(char in secret for char in "\r\n"):
             raise ConfigError("ASSISTANT_API_KEY не должен содержать переносы строк.")
@@ -209,45 +238,63 @@ def main(argv: list[str] | None = None) -> int:
                                  "max_tool_calls", 50)
         read_budget = positive_int(args.read_budget or config.get("ASSISTANT_READ_BUDGET", "16384"),
                                    "read_budget", 1_048_576)
-        if args.demo or search_demo or args.demo_idle:
-            model = IdleDemoModel() if args.demo_idle else DemoModel(args.source, search_query=args.demo_search)
+        context_tokens = 8192
+        if demo:
+            def model_factory():
+                return IdleDemoModel() if args.demo_idle else DemoModel(args.source, search_query=args.demo_search)
+
             print("ДЕМО: сценарная имитация. Нейросеть и сеть не используются.")
         else:
-            base_url = args.base_url or config.get("ASSISTANT_BASE_URL", "")
+            base_url = args.base_url or config.get("ASSISTANT_GATEWAY_URL", "")
             model_name = args.model or config.get("ASSISTANT_MODEL", "")
             if not base_url:
-                raise ConfigError("Не задан ASSISTANT_BASE_URL. "
-                                  "Скопируйте .env.example в .env и укажите адрес API из Unsloth. "
+                raise ConfigError("Не задан ASSISTANT_GATEWAY_URL. "
+                                  "Подготовьте deploy/assistant.env через scripts/bootstrap_lab.py. "
+                                  "Старый ASSISTANT_BASE_URL используется только при настройке backend. "
                                   "Для запуска без модели используйте --demo.")
             if not model_name and not args.check:
                 raise ConfigError("Не задан ASSISTANT_MODEL. "
                                   "Узнайте имя модели командой python -m assistant_lab --check.")
             timeout = positive_int(args.timeout or config.get("ASSISTANT_TIMEOUT", "60"),
                                    "timeout", 600)
-            max_tokens = positive_int(config.get("ASSISTANT_MAX_TOKENS", "2048"),
+            max_tokens = positive_int(config.get("ASSISTANT_MAX_TOKENS", "1024"),
                                       "max_tokens", 16_384)
-            model = LocalChatModel(base_url, model_name, secret, timeout, max_tokens)
+            context_tokens = positive_int(config.get("ASSISTANT_CONTEXT_TOKENS", "8192"), "context_tokens", 1000000)
+            limits = (
+                positive_int(config.get("ASSISTANT_TASK_MAX_REQUESTS", "50"), "task_max_requests", 1000),
+                positive_int(config.get("ASSISTANT_TASK_MAX_TOKENS", "1000000"), "task_max_tokens", 100000000),
+                positive_int(config.get("ASSISTANT_TASK_TIMEOUT", "1800"), "task_timeout", 86400))
+
+            def model_factory():
+                return GatewayClient(base_url, model_name, secret, timeout, max_tokens, budget=TaskBudget(*limits))
+
             if args.check:
-                models = model.list_models()
+                models = model_factory().list_models()
                 if not models:
-                    print("API доступен, но список моделей пуст. Загрузите модель в Unsloth.")
+                    print("Шлюз доступен, но список моделей пуст. Проверьте конфигурацию маршрутов.")
                     return 1
                 print("API доступен. Имена моделей для ASSISTANT_MODEL:")
                 for name in models:
                     print("  " + name)
                 print("Поддержку инструментов проверяет запуск стандартного поручения.")
                 return 0
-            print("Режим: настоящая локальная модель через API.")
-
-        if args.auto_plan or plan is not None:
-            with activity(ROOT / "runs", exclusive=False):
-                return run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget, secret)
+            print("Режим: модель через единый LLM-шлюз.")
 
         if idle_mode:
             interval = (positive_int(args.idle_interval, "idle_interval", 86400)
                         if args.idle_interval is not None else None)
-            return run_idle(ROOT, model, demo=args.demo_idle, max_steps=max_steps,
-                            max_calls=max_calls, read_budget=read_budget, secret=secret, interval=interval)
+            return run_idle(ROOT, model_factory, demo=args.demo_idle, max_steps=max_steps, max_calls=max_calls,
+                            read_budget=read_budget, secret=secret, interval=interval, context_tokens=context_tokens)
+
+        model = model_factory()
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+        trace_state["span"] = trace_stack.enter_context(span("task.execute", kind="AGENT", attributes={
+            "task_id": run_id, "run_id": run_id,
+            "task_kind": "workflow" if plan is not None or args.auto_plan else "review"}))
+        if args.auto_plan or plan is not None:
+            with activity(ROOT / "runs", exclusive=False):
+                return run_workflow(args, projects, plan, model, max_steps, max_calls, read_budget,
+                                    secret, run_id, context_tokens)
 
         selected = "project-review" if args.describe_project or search_demo else args.skill
         task = (f"Найди фразу {args.demo_search!r} через MCP и сохрани первое подтверждённое совпадение."
@@ -255,7 +302,8 @@ def main(argv: list[str] | None = None) -> int:
         success = run_assignment(ROOT, model, project=projects[0], task=task, selected=selected,
                                  skill_mode=skill_mode, source=args.source, max_steps=max_steps,
                                  max_calls=max_calls, read_budget=read_budget, secret=secret,
-                                 task_tools=TaskTools(queue, projects[0]))
+                                 task_tools=TaskTools(queue, projects[0]), run_id=run_id,
+                                 context_tokens=context_tokens)
         return 0 if success else 1
     except (ConfigError, ModelError, SkillError, WorkflowError, PlanningError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)

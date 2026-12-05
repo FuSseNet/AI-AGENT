@@ -23,7 +23,7 @@ class IntegrationTests(unittest.TestCase):
             source.write_bytes(b"class App {\n  int count = 1;\n}\n")
             project.joinpath("pom.xml").write_text("<project />\n", encoding="utf-8")
             env = root / ".env"
-            env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\n"
+            env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\n"
                            "ASSISTANT_MODEL=test\nASSISTANT_READ_BUDGET=1\n", encoding="utf-8")
             script = [
                 ("list", "list_files", {"path": ".", "limit": 10}),
@@ -84,7 +84,7 @@ class IntegrationTests(unittest.TestCase):
             project.joinpath("CMakeLists.txt").write_text(cmake, encoding="utf-8")
             project.joinpath("worker.cpp").write_text(source, encoding="utf-8")
             env = root / ".env"
-            env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n",
+            env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\nASSISTANT_MODEL=test\n",
                            encoding="utf-8")
             requests = []
 
@@ -133,7 +133,7 @@ class IntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             env = root / ".env"
-            env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\n", encoding="utf-8")
+            env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\n", encoding="utf-8")
             output = io.StringIO()
             with patch("assistant_lab.__main__.ROOT", root), \
                     patch("os.environ", {}), \
@@ -154,7 +154,7 @@ class IntegrationTests(unittest.TestCase):
             project.mkdir(parents=True)
             project.joinpath("README.md").write_text("Сервис хранит учебные задания.", encoding="utf-8")
             root.joinpath(".env").write_text(
-                "ASSISTANT_BASE_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n",
+                "ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\nASSISTANT_MODEL=test\n",
                 encoding="utf-8")
             requests = []
 

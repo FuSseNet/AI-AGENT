@@ -15,7 +15,7 @@ from .activity import ActivityBusy, activity, check_regular_file, ensure_directo
 from .agent import AgentRunner, SYSTEM_PROMPT
 from .config import ConfigError
 from .events import EventLog
-from .owner import run_assignment
+from .owner import prepare_context, run_assignment
 from .providers import DemoModel
 from .skills import SkillError
 from .task_queue import TaskQueue
@@ -125,7 +125,7 @@ def _publish(catalog, name, rule, run_id, result, demo):
         view.rename(catalog / name)
 
 
-def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budget, secret):
+def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budget, secret, context_tokens):
     def busy():
         try:
             with activity(runs, exclusive=True):
@@ -141,7 +141,7 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
             success = run_assignment(queue.root, DemoModel() if demo else model,
                                      project=Path(task["project"]), task=task["task"], skill_mode=not demo,
                                      max_steps=max_steps, max_calls=max_calls, read_budget=read_budget,
-                                     secret=secret, queue_run_id=task["run_id"])
+                                     secret=secret, run_id=task["run_id"], queued=True, context_tokens=context_tokens)
         except (OSError, ValueError, SkillError):
             success = queue.has_report(task["run_id"])
             if not success:
@@ -165,7 +165,8 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
               "выбери одну задачу и предложи её реализацию через propose_view. При ошибке "
               "исправь правило. После проверки заверши ответ.")
     runner = AgentRunner(model, tools, log, max_steps=max_steps, max_tool_calls=max_calls,
-                         on_event=print, should_yield=busy, system_prompt=prompt)
+                         on_event=print, should_yield=busy, system_prompt=prompt,
+                         context_manager=prepare_context(model, run_id, log, context_tokens))
     result = runner.run("Реализуй одно новое представление списка заданий.")
     if result.status == "yielded":
         if queue.has_pending(demo):
@@ -190,15 +191,17 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
     return "finished" if len(pending) == 1 else "published"
 
 
-def run_idle(root, model, *, demo, max_steps, max_calls, read_budget, secret, interval=None):
+def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, secret, context_tokens, interval=None):
     runs = root / "runs"
     queue = TaskQueue(root)
     catalog = root / "workspace" / "idle-demo" / "views" if demo else root / "study_planner" / "views"
     while True:
         try:
             with activity(runs / "idle-worker", exclusive=True):
-                outcome = _cycle(queue, runs, catalog, model, demo=demo, max_steps=max_steps,
-                                 max_calls=max_calls, read_budget=read_budget, secret=secret)
+                # Each separate assignment or pet-project cycle gets a fresh task budget.
+                outcome = _cycle(queue, runs, catalog, model_factory(), demo=demo, max_steps=max_steps,
+                                 max_calls=max_calls, read_budget=read_budget, secret=secret,
+                                 context_tokens=context_tokens)
         except ActivityBusy:
             print("Автономная работа отложена: занят сеанс ассистента.")
             outcome = "busy"

@@ -58,7 +58,7 @@ class PlannerCliTests(unittest.TestCase):
         (self.default_project / "README.md").write_text("PRIVATE_DEFAULT_SOURCE\n", encoding="utf-8")
         self.env = self.root / "test.settings"
         self.env.write_text(
-            "ASSISTANT_BASE_URL=http://localhost:8000/v1\n"
+            "ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=test-scoped-key\n"
             "ASSISTANT_MODEL=planner-and-worker-test\n",
             encoding="utf-8",
         )
@@ -106,7 +106,7 @@ class PlannerCliTests(unittest.TestCase):
         return folders[0]
 
     def assert_planning_request(self, request, projects):
-        self.assertEqual(request["tools"], [])
+        self.assertEqual(request .get("tools", []), [])
         self.assertEqual([item["role"] for item in request["messages"]], ["system", "user"])
         text = "\n".join(item["content"] for item in request["messages"])
         self.assertIn("project-review", text)
@@ -214,7 +214,7 @@ class PlannerCliTests(unittest.TestCase):
         )
         self.assertEqual(code, 1, output + errors)
         self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["tools"], [])
+        self.assertEqual(requests[0] .get("tools", []), [])
         self.assertIn(question, output)
         self.assertIn("Запросов к модели на планирование: 1.", output)
         self.assertFalse(list(self.root.glob("workspace/reports/*/*/report.md")))
@@ -226,7 +226,7 @@ class PlannerCliTests(unittest.TestCase):
         )
         self.assertEqual(code, 1, output + errors)
         self.assertEqual(len(requests), 2)
-        self.assertTrue(all(request["tools"] == [] for request in requests))
+        self.assertTrue(all(request.get("tools", []) == [] for request in requests))
         self.assertIn("Запросов к модели на планирование: 2.", output)
         self.assertFalse(list(self.root.glob("workspace/reports/*/*/report.md")))
         self.assertFalse(list(self.root.glob("workspace/reports/*/step-*")))
@@ -239,8 +239,8 @@ class PlannerCliTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, output + errors)
         self.assertEqual(len(requests), 6)
-        self.assertEqual(requests[0]["tools"], [])
-        self.assertEqual(requests[1]["tools"], [])
+        self.assertEqual(requests[0] .get("tools", []), [])
+        self.assertEqual(requests[1] .get("tools", []), [])
         self.assert_fresh_execution(requests[2], planned)
         self.assertNotIn("This is not JSON.", json.dumps(requests[2]))
         self.assertIn("Запросов к модели на планирование: 2.", output)

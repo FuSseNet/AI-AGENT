@@ -157,7 +157,7 @@ class TaskQueueTests(unittest.TestCase):
 
     def test_model_routes_to_queue_and_worker_uses_the_saved_project(self):
         env = self.root / ".env"
-        env.write_text("ASSISTANT_BASE_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n", encoding="utf-8")
+        env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_API_KEY=fixture-key\nASSISTANT_MODEL=test\n", encoding="utf-8")
         task = "Опиши назначение проекта по README и сохрани отчёт"
         call = DemoModel._call
         final = {"role": "assistant", "content": "Готово."}

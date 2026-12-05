@@ -16,6 +16,7 @@ from .providers import ModelError
 from .skills import SkillRegistry
 from .skill_tools import minimum_input_files
 from .workflows import WorkflowError, WorkflowStep, validate_project_roots
+from .telemetry import span
 
 
 class PlanningError(ValueError):
@@ -177,6 +178,13 @@ class ModelPlanner:
         return tuple(steps)
 
     def plan(self, task: str, projects: list[Path]) -> PlanResult:
+        with span("planner.plan") as trace:
+            result = self._plan(task, projects)
+            trace.set(status=result.status, count=len(result.steps), planning_requests=result.requests)
+            trace.set_status("failed" if result.status == "failed" else "completed")
+            return result
+
+    def _plan(self, task: str, projects: list[Path]) -> PlanResult:
         if not _text(task, 16384):
             raise PlanningError("Нужно непустое поручение до 16384 символов в корректном UTF-8.")
         try:

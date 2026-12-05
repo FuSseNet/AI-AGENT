@@ -11,11 +11,12 @@ from urllib.request import Request
 
 from assistant_lab.config import ConfigError, load_env, local_base_url
 from assistant_lab.providers import LocalChatModel, ModelError, _NoRedirects
+from assistant_lab.gateway import GatewayClient
 
 
 class ProviderTests(unittest.TestCase):
     def setUp(self):
-        self.model = LocalChatModel("http://127.0.0.1:8000/v1", "test-model")
+        self.model = GatewayClient("http://127.0.0.1:8000/v1", "test-model", "test-scoped-key")
 
     def test_chat_payload_and_tool_call_response(self):
         message = {"role": "assistant", "content": None, "tool_calls": [{
