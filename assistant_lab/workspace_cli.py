@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from .sandbox import DockerSandbox, SandboxError, SnapshotManager, snapshot_root
+from .sandbox import DockerSandbox, SandboxCleanupUnconfirmed, SandboxError, SnapshotManager, snapshot_root
 
 
 DEFAULT_STORE = snapshot_root()
@@ -20,10 +20,11 @@ def parser() -> argparse.ArgumentParser:
     sub = result.add_subparsers(dest="action", required=True)
     preview = sub.add_parser("preview", help="Показать отбор файлов без копирования и Docker")
     preview.add_argument("source", type=Path)
-    create = sub.add_parser("create", help="Создать snapshot без изменения исходника и запуска Docker")
+    create = sub.add_parser("create", help="Создать snapshot; опция --git инициализирует репозиторий в Docker")
     create.add_argument("source", type=Path)
     create.add_argument("--mode", choices=("read", "edit"), default="read")
     create.add_argument("--task-id")
+    create.add_argument("--git", action="store_true", help="Создать в Docker локальную историю выбранных файлов")
     for action in (preview, create):
         action.add_argument("--include", action="append", default=[],
                             help="Включить совпадающие относительные пути; можно повторять. * включает /.")
@@ -55,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
             output = manager.preview(args.source, include=args.include, exclude=args.exclude)
         elif args.action == "create":
             snapshot = manager.create(args.source, mode=args.mode, task_id=args.task_id,
-                                      include=args.include, exclude=args.exclude)
+                                      include=args.include, exclude=args.exclude, git=args.git)
             output = {"task_id": snapshot.task_id, "mode": snapshot.mode,
                       "directory": str(snapshot.directory), "files": len(snapshot.baseline)}
         elif args.action == "run":
@@ -71,6 +72,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Ассистент — рабочая копия проекта")
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0 if output.get("ok", True) else 1
+    except SandboxCleanupUnconfirmed as error:
+        print(str(error) + " Проверьте контейнер и только затем выполните unlock --yes.", file=sys.stderr)
+        return 1
     except (SandboxError, OSError):
         print("Операция не выполнена: проверьте профиль, пути, конфликты, лимиты и Docker. "
               "Исходник не применяется автоматически.", file=sys.stderr)

@@ -58,7 +58,10 @@ async def deliver(conn, bot, owner, chat, event):
         if not pending:
             answer = conn.execute("""SELECT content FROM assistant_lab.messages WHERE conversation_id=%s
                 AND task_id=%s AND role='assistant' ORDER BY sequence DESC LIMIT 1""", (cid, task_id)).fetchone()
-            body = answer["content"] if answer else task["error_code"] or event["status"]
+            if task["status"] in {"canceled", "interrupted"}:
+                body = (task["result"] or {}).get("text") or task["error_code"] or task["status"]
+            else:
+                body = answer["content"] if answer else task["error_code"] or event["status"]
         if incoming:
             text = prefix + body
         else:
@@ -79,10 +82,39 @@ async def deliver(conn, bot, owner, chat, event):
                     raise
             else:
                 continue
-        sent = await bot.send_message(chat, part, message_thread_id=thread, disable_notification=True, reply_markup=markup)
+        sent = await bot.send_message(chat, part, message_thread_id=thread,
+                                      disable_notification=event.get("kind") != "reminder", reply_markup=markup)
         if task_id and index == 0:
             conn.execute("""INSERT INTO assistant_lab.tg_cards VALUES(%s,%s)
                 ON CONFLICT(task_id) DO UPDATE SET message_id=excluded.message_id""", (task_id, sent.message_id))
+
+
+def enqueue_due(conn, owner):
+    from ...reminders import PERIODS
+    from datetime import timezone
+    rows = conn.execute("""SELECT r.id,r.conversation_id,r.body,c.title,r.recurrence,r.due_at,now() AS tick
+        FROM assistant_lab.reminders r
+        JOIN assistant_lab.conversations c ON c.id=r.conversation_id
+        JOIN assistant_lab.tg_owner o ON o.owner_id=r.owner_id AND o.user_id IS NOT NULL
+        WHERE r.owner_id=%s AND r.queued_at IS NULL AND r.due_at<=now()
+        ORDER BY r.due_at,r.id LIMIT 32 FOR UPDATE OF r SKIP LOCKED""", (owner,)).fetchall()
+    for row in rows:
+        cid = row["conversation_id"]
+        title = row["title"] or "Разговор " + str(cid)[:8]
+        conn.execute("""INSERT INTO assistant_lab.tg_topics(conversation_id,owner_id,title)
+            VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""", (cid, owner, title[:128]))
+        conn.execute("""INSERT INTO assistant_lab.tg_delivery(owner_id,payload)
+            VALUES(%s,jsonb_build_object('kind','reminder','conversation',%s::uuid,
+            'reminder',%s::uuid,'text',%s::text,'recover',true))""",
+                     (owner, cid, row["id"], "Напоминание: " + row["body"]))
+        if row["recurrence"] == "once":
+            conn.execute("UPDATE assistant_lab.reminders SET queued_at=now() WHERE id=%s", (row["id"],))
+        else:
+            period = PERIODS[row["recurrence"]]
+            due = row["due_at"].astimezone(timezone.utc)
+            elapsed = row["tick"].astimezone(timezone.utc) - due
+            next_due = due + (elapsed // period + 1) * period
+            conn.execute("UPDATE assistant_lab.reminders SET due_at=%s WHERE id=%s", (next_due, row["id"]))
 
 
 async def deliver_one(store, bot, owner):
@@ -90,6 +122,7 @@ async def deliver_one(store, bot, owner):
         if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,921)) AS ok",
                             (owner,)).fetchone()["ok"]:
             return False
+        enqueue_due(conn, owner)
         row = conn.execute("""SELECT d.*,o.user_id FROM assistant_lab.tg_delivery d
             JOIN assistant_lab.tg_owner o USING(owner_id) WHERE owner_id=%s AND state='pending'
             ORDER BY id LIMIT 1 FOR UPDATE OF d""", (owner,)).fetchone()

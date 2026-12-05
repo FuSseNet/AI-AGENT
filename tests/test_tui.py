@@ -13,6 +13,31 @@ from assistant_lab.storage import PostgresStore
 
 
 @unittest.skipUnless(importlib.util.find_spec("textual"), "Requires the TUI extra")
+class ReminderInputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_keyboard_and_paste_reject_impossible_dates(self):
+        from textual.app import App
+        from assistant_lab.tui.reminder_panel import ReminderDateInput
+
+        app = App()
+        async with app.run_test() as pilot:
+            field = ReminderDateInput()
+            await app.screen.mount(field)
+            field.focus()
+            await pilot.press("1", "2")
+            before = field.value, field.cursor_position
+            await pilot.press("3")
+            self.assertEqual((field.value, field.cursor_position), before)
+            self.assertIn("12-MM-YY HH:MM", field.render_line(0).text)
+            for invalid in ("31-04-26 12:00", "29-02-27 12:00", "01-01-26 24:00", "01-01-26 23:60"):
+                field.replace(invalid, 0, len(field.mask))
+                self.assertEqual((field.value, field.cursor_position), before)
+            field.replace("2902282359", 0, len(field.mask))
+            self.assertEqual(field.value, "29-02-28 23:59")
+            await pilot.press("backspace", "8")
+            self.assertEqual(field.value, "29-02-28 23:58")
+
+
+@unittest.skipUnless(importlib.util.find_spec("textual"), "Requires the TUI extra")
 class MessageParserTests(unittest.TestCase):
     def test_fences_keep_order_language_and_literal_content(self):
         from assistant_lab.tui.blocks import CodeBlock, MarkdownBlock
@@ -37,6 +62,39 @@ class MessageParserTests(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("textual") and os.getenv("ASSISTANT_TEST_DATABASE_URL"),
                      "Requires TUI extra and disposable PostgreSQL")
 class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_choose_snapshot_submit_and_detach(self):
+        from assistant_lab.sandbox import SnapshotManager
+        from assistant_lab.tui.app import ChatApp
+
+        store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        store.initialize_schema()
+        owner = "tui-test-" + str(uuid4())
+        self.addCleanup(self.clean, store, owner)
+        service = AssistantService(store)
+        app = ChatApp(service, owner)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "project").mkdir()
+            app.snapshot_manager = SnapshotManager(root / "snapshots")
+            app.snapshot_manager.create(root / "project", task_id="demo", mode="edit")
+            async with app.run_test() as pilot:
+                await pilot.press("ctrl+n", "ctrl+p", *"sandbox")
+                await pilot.pause(0.4)
+                await pilot.press("enter")
+                await pilot.pause()
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                self.assertIn("demo · edit", str(app.query_one("#snapshot").content))
+                await pilot.press("h", "i", "enter")
+                task = service.list_tasks(owner)[0]
+                self.assertEqual(task.metadata["kind"], "sandbox")
+                self.assertEqual(task.metadata["snapshot_id"], "demo")
+                app.action_snapshot()
+                await pilot.pause()
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertFalse(app.query_one("#snapshot").display)
+
     async def test_send_switch_and_preserve_draft(self):
         from textual.widgets import Input, RichLog
         from assistant_lab.tui.app import ChatApp

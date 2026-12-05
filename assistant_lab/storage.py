@@ -44,6 +44,11 @@ class Task:
     error_code: str | None
     created_at: datetime
     updated_at: datetime
+    input_text: str | None = None
+    input_revision: int = 0
+    heartbeat_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
 
 
 _STATES = frozenset({"queued", "running", "waiting_input", "waiting_approval",
@@ -95,7 +100,38 @@ def _task(row: dict) -> Task:
     return Task(str(row["id"]), row["owner_id"], str(row["conversation_id"]),
                 row["goal"], row["status"], str(row["run_id"]) if row["run_id"] else None,
                 row["metadata"], row["result"], row["error_code"],
-                row["created_at"], row["updated_at"])
+                row["created_at"], row["updated_at"], row.get("input_text"), row.get("input_revision", 0),
+                row.get("heartbeat_at"), row.get("lease_expires_at"), row.get("cancel_requested_at"))
+
+
+def _lease_seconds(value: int) -> int:
+    if type(value) is not int or not 2 <= value <= 3600:
+        raise StorageError("Lease задачи должна быть от 2 до 3600 секунд.")
+    return value
+
+
+_RUN_LOCK_SALT = 921724816203
+
+
+class RunGuard:
+    """The original session must stay alive; checking never reconnects."""
+    def __init__(self, connection: Any, acquired: bool):
+        self._connection, self._acquired = connection, acquired
+
+    def __bool__(self) -> bool:
+        return self._acquired
+
+    def check(self) -> None:
+        if not self._acquired:
+            raise StorageError("Попытка уже принадлежит другому исполнителю.")
+        try:
+            if self._connection.closed:
+                raise StorageError("Соединение блокировки попытки потеряно.")
+            self._connection.execute("SELECT 1")
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageUnavailable("Соединение блокировки попытки потеряно.") from None
 
 
 _DDL = (
@@ -112,6 +148,16 @@ _DDL = (
         FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id) ON DELETE CASCADE)""",
     """ALTER TABLE assistant_lab.conversations ADD COLUMN IF NOT EXISTS snapshot_id text,
            ADD COLUMN IF NOT EXISTS snapshot_revision bigint NOT NULL DEFAULT 0""",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.reminders (
+           id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
+           due_at timestamptz NOT NULL, time_zone text NOT NULL, body text NOT NULL,
+           queued_at timestamptz,
+           FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id)
+           ON DELETE CASCADE)""",
+    """ALTER TABLE assistant_lab.reminders ADD COLUMN IF NOT EXISTS recurrence text NOT NULL
+           DEFAULT 'once' CHECK (recurrence IN ('once','hourly','daily','weekly'))""",
+    """CREATE INDEX IF NOT EXISTS reminders_due ON assistant_lab.reminders(owner_id,due_at)
+           WHERE queued_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.tasks (
            id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
            goal text NOT NULL, status text NOT NULL CHECK(status IN
@@ -121,6 +167,16 @@ _DDL = (
            FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id),
            UNIQUE(id,owner_id))""",
     """CREATE INDEX IF NOT EXISTS task_queue ON assistant_lab.tasks(status,created_at,id)""",
+    "ALTER TABLE assistant_lab.tasks ADD COLUMN IF NOT EXISTS input_text text",
+    "ALTER TABLE assistant_lab.tasks ADD COLUMN IF NOT EXISTS input_revision integer NOT NULL DEFAULT 0",
+    "ALTER TABLE assistant_lab.tasks ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz",
+    "ALTER TABLE assistant_lab.tasks ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz",
+    "ALTER TABLE assistant_lab.tasks ADD COLUMN IF NOT EXISTS cancel_requested_at timestamptz",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.task_inputs (
+           task_id uuid NOT NULL, owner_id text NOT NULL, revision integer NOT NULL CHECK(revision BETWEEN 1 AND 8),
+           question text NOT NULL, answer text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+           PRIMARY KEY(task_id,revision),
+           FOREIGN KEY(task_id,owner_id) REFERENCES assistant_lab.tasks(id,owner_id) ON DELETE CASCADE)""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.runs (
            id uuid PRIMARY KEY, task_id uuid NOT NULL, owner_id text NOT NULL,
            started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
@@ -308,7 +364,8 @@ class PostgresStore:
                                 (conversation_id, owner_id)).fetchall()
         if len(rows) > 4096:
             raise StorageError("История превышает предел выдачи; требуется управление архивом контекста.")
-        return [{"role": row["role"], "content": row["content"], **row["extra"]} for row in rows]
+        return [{"role": row["role"], "content": row["content"],
+                 **{key: value for key, value in row["extra"].items() if key != "input_revision"}} for row in rows]
 
     def submit_task(self, owner_id: str, conversation_id: str, goal: str,
                     metadata: dict | None = None) -> Task:
@@ -363,15 +420,17 @@ class PostgresStore:
                                 "ORDER BY created_at DESC,id DESC LIMIT %s", (owner_id, limit)).fetchall()
             return [_task(row) for row in rows]
 
-    def claim_task(self, owner_id: str | None = None) -> Task | None:
+    def claim_task(self, owner_id: str | None = None, *, lease_seconds: int = 30) -> Task | None:
         if owner_id is not None:
             _owner(owner_id)
+        lease_seconds = _lease_seconds(lease_seconds)
         with self.connection() as conn:
             # Lock the conversation first: even two workers cannot concurrently
             # execute two tasks whose responses share the same history.
             sql = ("SELECT c.id,c.owner_id FROM assistant_lab.conversations c WHERE "
                    "EXISTS(SELECT 1 FROM assistant_lab.tasks q WHERE q.conversation_id=c.id AND q.status='queued') "
-                   "AND NOT EXISTS(SELECT 1 FROM assistant_lab.tasks r WHERE r.conversation_id=c.id AND r.status='running') ")
+                   "AND NOT EXISTS(SELECT 1 FROM assistant_lab.tasks r WHERE r.conversation_id=c.id "
+                   "AND r.status IN ('running','waiting_input','waiting_approval')) ")
             params: tuple = ()
             if owner_id is not None:
                 sql += "AND c.owner_id=%s "
@@ -391,9 +450,200 @@ class PostgresStore:
             run_id = str(uuid4())
             conn.execute("INSERT INTO assistant_lab.runs(id,task_id,owner_id,status) VALUES(%s::uuid,%s::uuid,%s,'running')",
                          (run_id, str(row["id"]), row["owner_id"]))
-            claimed = conn.execute("UPDATE assistant_lab.tasks SET status='running',run_id=%s::uuid,updated_at=now() "
-                                   "WHERE id=%s::uuid RETURNING *", (run_id, str(row["id"]))).fetchone()
+            claimed = conn.execute("UPDATE assistant_lab.tasks SET status='running',run_id=%s::uuid,"
+                                   "heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+make_interval(secs=>%s),"
+                                   "updated_at=clock_timestamp() WHERE id=%s::uuid RETURNING *",
+                                   (run_id, lease_seconds, str(row["id"]))).fetchone()
             return _task(claimed)
+
+    @staticmethod
+    def _locked_task(conn: Any, owner_id: str, task_id: str) -> dict:
+        """All control transitions lock conversation before task, like claim/finish."""
+        current = conn.execute("SELECT conversation_id FROM assistant_lab.tasks WHERE id=%s::uuid AND owner_id=%s",
+                               (task_id, owner_id)).fetchone()
+        if current is None:
+            raise StorageError("Задача не найдена или недоступна владельцу.")
+        PostgresStore._get_conversation(conn, owner_id, str(current["conversation_id"]), lock=True)
+        row = conn.execute("SELECT * FROM assistant_lab.tasks WHERE id=%s::uuid AND owner_id=%s FOR UPDATE",
+                           (task_id, owner_id)).fetchone()
+        if row is None:
+            raise StorageError("Задача не найдена или недоступна владельцу.")
+        return row
+
+    @contextmanager
+    def run_guard(self, owner_id: str, task_id: str, run_id: str) -> Iterator[RunGuard]:
+        """A session lock proves a live executor still owns this attempt.
+
+        An expired heartbeat alone cannot release a task while its executor
+        holds this lock. The connection is dedicated and has no long transaction.
+        """
+        owner_id, task_id, run_id = _owner(owner_id), checked_id(task_id), checked_id(run_id)
+        with self.connection() as conn:
+            conn.autocommit = True
+            conn.execute("SET statement_timeout='2s'")
+            locked = conn.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,%s)) AS locked",
+                                  (run_id, _RUN_LOCK_SALT)).fetchone()["locked"]
+            if not locked:
+                yield RunGuard(conn, False)
+                return
+            try:
+                row = conn.execute("SELECT 1 FROM assistant_lab.tasks WHERE id=%s::uuid AND owner_id=%s "
+                                   "AND run_id=%s::uuid AND status='running' "
+                                   "AND lease_expires_at>clock_timestamp()", (task_id, owner_id, run_id)).fetchone()
+                yield RunGuard(conn, row is not None)
+            finally:
+                # Closing a disconnected session releases its lock server-side;
+                # raw driver details are suppressed by connection().
+                if not conn.closed:
+                    conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s,%s))",
+                                 (run_id, _RUN_LOCK_SALT))
+
+    def heartbeat(self, owner_id: str, task_id: str, run_id: str, *, lease_seconds: int = 30) -> dict:
+        owner_id, task_id, run_id = _owner(owner_id), checked_id(task_id), checked_id(run_id)
+        lease_seconds = _lease_seconds(lease_seconds)
+        with self.connection() as conn:
+            row = conn.execute("UPDATE assistant_lab.tasks SET heartbeat_at=clock_timestamp(),"
+                               "lease_expires_at=clock_timestamp()+make_interval(secs=>%s) "
+                               "WHERE id=%s::uuid AND owner_id=%s AND run_id=%s::uuid AND status='running' "
+                               "AND lease_expires_at>clock_timestamp() RETURNING cancel_requested_at",
+                               (lease_seconds, task_id, owner_id, run_id)).fetchone()
+            return {"active": row is not None,
+                    "cancel_requested": row is not None and row["cancel_requested_at"] is not None}
+
+    def request_cancel(self, owner_id: str, task_id: str) -> Task:
+        owner_id, task_id = _owner(owner_id), checked_id(task_id)
+        with self.connection() as conn:
+            row = self._locked_task(conn, owner_id, task_id)
+            if row["status"] == "canceled":
+                return _task(row)
+            if row["status"] not in {"queued", "running", "waiting_input", "waiting_approval"}:
+                raise StorageError("Завершённую задачу отменить нельзя.")
+            status = "running" if row["status"] == "running" else "canceled"
+            result = row["result"] if status == "running" else {"text": "Задача отменена владельцем."}
+            updated = conn.execute("UPDATE assistant_lab.tasks SET status=%s,cancel_requested_at=coalesce("
+                                   "cancel_requested_at,clock_timestamp()),updated_at=clock_timestamp(),result=%s::jsonb "
+                                   "WHERE id=%s::uuid RETURNING *", (status, _json(result), task_id)).fetchone()
+            return _task(updated)
+
+    def recover_expired(self, owner_id: str | None = None, *, limit: int = 20,
+                        include_legacy: bool = False) -> list[Task]:
+        """End lost attempts without requeueing or repeating any effects.
+
+        Legacy running rows have no lease and are excluded unless the operator
+        explicitly confirms that old workers have been stopped.
+        """
+        if owner_id is not None:
+            owner_id = _owner(owner_id)
+        if type(limit) is not int or not 1 <= limit <= 100 or type(include_legacy) is not bool:
+            raise StorageError("Некорректные параметры восстановления очереди.")
+        recovered = []
+        expired = "(t.lease_expires_at<clock_timestamp()" + (" OR t.lease_expires_at IS NULL" if include_legacy else "") + ")"
+        with self.connection() as conn:
+            query = ("SELECT c.id,c.owner_id FROM assistant_lab.conversations c WHERE EXISTS("
+                     "SELECT 1 FROM assistant_lab.tasks t WHERE t.conversation_id=c.id AND t.status='running' AND "
+                     + expired + ") ")
+            params: tuple = ()
+            if owner_id is not None:
+                query += "AND c.owner_id=%s "
+                params = (owner_id,)
+            rows = conn.execute(query + "ORDER BY c.id FOR UPDATE OF c SKIP LOCKED LIMIT %s",
+                                (*params, limit)).fetchall()
+            for conversation in rows:
+                attempts = conn.execute("SELECT * FROM assistant_lab.tasks t WHERE t.conversation_id=%s::uuid "
+                                        "AND t.status='running' AND " + expired + " FOR UPDATE OF t SKIP LOCKED",
+                                        (str(conversation["id"]),)).fetchall()
+                for task in attempts:
+                    run_id = str(task["run_id"])
+                    locked = conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,%s)) AS locked",
+                                          (run_id, _RUN_LOCK_SALT)).fetchone()["locked"]
+                    if not locked:
+                        continue
+                    conn.execute("UPDATE assistant_lab.operations SET state='unknown',finished_at=clock_timestamp() "
+                                 "WHERE task_id=%s::uuid AND run_id=%s::uuid AND state='started'",
+                                 (str(task["id"]), run_id))
+                    review = conn.execute("SELECT EXISTS(SELECT 1 FROM assistant_lab.operations WHERE task_id=%s::uuid "
+                                          "AND run_id=%s::uuid AND state='unknown') AS required",
+                                          (str(task["id"]), run_id)).fetchone()["required"]
+                    # A lost sandbox executor may leave its snapshot lease and
+                    # an orphan container; only the owner may reconcile/unlock.
+                    review = review or task["metadata"].get("kind") == "sandbox"
+                    result = {"text": "Исполнитель потерян. Попытка прервана; действия автоматически не повторяются.",
+                              "requires_review": review}
+                    updated = conn.execute("UPDATE assistant_lab.tasks SET status='interrupted',error_code='worker_lost',"
+                                           "result=%s::jsonb,updated_at=clock_timestamp() WHERE id=%s::uuid RETURNING *",
+                                           (_json(result), str(task["id"]))).fetchone()
+                    conn.execute("UPDATE assistant_lab.runs SET status='interrupted',error_code='worker_lost',"
+                                 "finished_at=clock_timestamp() WHERE id=%s::uuid", (run_id,))
+                    recovered.append(_task(updated))
+        return recovered
+
+    def resume_task(self, owner_id: str, task_id: str, answer: str) -> Task:
+        owner_id, task_id = _owner(owner_id), checked_id(task_id)
+        answer = checked_text(answer, "Ответ на уточнение", 16_384)
+        with self.connection() as conn:
+            row = self._locked_task(conn, owner_id, task_id)
+            if row["status"] != "waiting_input":
+                raise StorageError("Ответить можно только задаче в состоянии waiting_input.")
+            revision = row["input_revision"] + 1
+            if revision > 8:
+                raise StorageError("Превышен предел восьми уточнений одной задачи.")
+            question = (row["result"] or {}).get("question") or (row["result"] or {}).get("text")
+            if not isinstance(question, str) or not question.strip():
+                latest = conn.execute("SELECT content FROM assistant_lab.messages WHERE task_id=%s::uuid AND owner_id=%s "
+                                      "AND role='assistant' ORDER BY sequence DESC LIMIT 1", (task_id, owner_id)).fetchone()
+                question = latest["content"] if latest else "Уточнение поручения"
+            question = checked_text(question, "Уточнение", 16_384)
+            sizes = conn.execute("SELECT coalesce(sum(octet_length(question)+octet_length(answer)),0) AS size, "
+                                 "coalesce(sum(octet_length(answer)),0) AS answers "
+                                 "FROM assistant_lab.task_inputs WHERE task_id=%s::uuid AND owner_id=%s",
+                                 (task_id, owner_id)).fetchone()
+            if sizes["answers"] + len(answer.encode("utf-8")) > 16_384:
+                raise StorageError("Суммарные ответы на уточнения превышают 16 КиБ.")
+            if sizes["size"] + len(question.encode("utf-8")) + len(answer.encode("utf-8")) > 32_768:
+                raise StorageError("Суммарный текст уточнений превышает 32 КиБ.")
+            conn.execute("INSERT INTO assistant_lab.task_inputs(task_id,owner_id,revision,question,answer) "
+                         "VALUES(%s::uuid,%s,%s,%s,%s)", (task_id, owner_id, revision, question, answer))
+            updated = conn.execute("UPDATE assistant_lab.tasks SET status='queued',run_id=NULL,result=NULL,error_code=NULL,"
+                                   "input_revision=%s,input_text=%s,heartbeat_at=NULL,lease_expires_at=NULL,"
+                                   "cancel_requested_at=NULL,updated_at=clock_timestamp() WHERE id=%s::uuid RETURNING *",
+                                   (revision, answer, task_id)).fetchone()
+            return _task(updated)
+
+    def task_inputs(self, owner_id: str, task_id: str) -> list[dict]:
+        owner_id, task_id = _owner(owner_id), checked_id(task_id)
+        with self.connection() as conn:
+            row = conn.execute("SELECT id FROM assistant_lab.tasks WHERE id=%s::uuid AND owner_id=%s",
+                               (task_id, owner_id)).fetchone()
+            if row is None:
+                raise StorageError("Задача не найдена или недоступна владельцу.")
+            return conn.execute("SELECT revision,question,answer FROM assistant_lab.task_inputs WHERE task_id=%s::uuid "
+                                "AND owner_id=%s ORDER BY revision", (task_id, owner_id)).fetchall()
+
+    def prepare_attempt(self, owner_id: str, task_id: str, run_id: str) -> tuple[list[dict], str]:
+        """Persist this input once and return history preceding that exact turn."""
+        owner_id, task_id, run_id = _owner(owner_id), checked_id(task_id), checked_id(run_id)
+        with self.connection() as conn:
+            task = self._locked_task(conn, owner_id, task_id)
+            if task["status"] != "running" or str(task["run_id"]) != run_id:
+                raise StorageError("Попытка задачи больше не активна.")
+            content = task["input_text"] if task["input_revision"] else task["goal"]
+            content = checked_text(content, "Вход задачи", 32_768)
+            existing = conn.execute("SELECT sequence FROM assistant_lab.messages WHERE task_id=%s::uuid AND owner_id=%s "
+                                    "AND role='user' AND extra->>'input_revision'=%s ORDER BY sequence LIMIT 1",
+                                    (task_id, owner_id, str(task["input_revision"]))).fetchone()
+            if existing is None:
+                self._append(conn, owner_id, str(task["conversation_id"]), "user", content,
+                             {"input_revision": task["input_revision"]}, task_id, run_id)
+                existing = conn.execute("SELECT next_sequence AS sequence FROM assistant_lab.conversations WHERE id=%s::uuid",
+                                        (str(task["conversation_id"]),)).fetchone()
+            rows = conn.execute("SELECT role,content,extra FROM assistant_lab.messages WHERE conversation_id=%s::uuid "
+                                "AND owner_id=%s AND sequence<%s ORDER BY sequence LIMIT 4097",
+                                (str(task["conversation_id"]), owner_id, existing["sequence"])).fetchall()
+            if len(rows) > 4096:
+                raise StorageError("История превышает предел выдачи; требуется управление архивом контекста.")
+            history = [{"role": row["role"], "content": row["content"],
+                        **{key: value for key, value in row["extra"].items() if key != "input_revision"}} for row in rows]
+            return history, content
 
     def finish_task(self, owner_id: str, task_id: str, status: str, result: dict | None = None,
                     error_code: str | None = None, *, expected_run_id: str | None = None,
@@ -419,6 +669,25 @@ class PostgresStore:
                                (task_id, owner_id)).fetchone()
             if row["status"] != "running" or (expected_run_id is not None and str(row["run_id"]) != expected_run_id):
                 raise StorageError("Задача уже завершена или запущена другой попыткой.")
+            if row["cancel_requested_at"] is not None:
+                status, error_code = "canceled", "owner_canceled"
+                result = {"text": "Задача отменена владельцем. Выполненные действия не откатываются автоматически."}
+                assistant_text = result["text"]
+            elif status not in {"canceled", "interrupted"} and row["lease_expires_at"] is not None:
+                active = conn.execute("SELECT %s>clock_timestamp() AS active", (row["lease_expires_at"],)).fetchone()["active"]
+                if not active:
+                    status, error_code = "interrupted", "worker_lease_lost"
+                    result = {"text": "Lease исполнителя истекла. Попытка прервана без автоматического повтора."}
+                    assistant_text = result["text"]
+            if status in {"canceled", "interrupted"}:
+                conn.execute("UPDATE assistant_lab.operations SET state='unknown',finished_at=clock_timestamp() "
+                             "WHERE task_id=%s::uuid AND run_id=%s::uuid AND state='started'",
+                             (task_id, str(row["run_id"])))
+                review = conn.execute("SELECT EXISTS(SELECT 1 FROM assistant_lab.operations WHERE task_id=%s::uuid "
+                                      "AND run_id=%s::uuid AND state='unknown') AS required",
+                                      (task_id, str(row["run_id"]))).fetchone()["required"]
+                result = {**(result or {}), "requires_review": review}
+            encoded = None if result is None else _json(result)
             updated = conn.execute("UPDATE assistant_lab.tasks SET status=%s,result=%s::jsonb,error_code=%s,updated_at=now() "
                                    "WHERE id=%s::uuid RETURNING *", (status, encoded, error_code, task_id)).fetchone()
             conn.execute("UPDATE assistant_lab.runs SET status=%s,error_code=%s,finished_at=now() WHERE id=%s::uuid",
@@ -435,6 +704,16 @@ class PostgresStore:
             raise StorageError("Аргументы операции должны быть объектом.")
         encoded, operation_id = _json(arguments), str(uuid4())
         with self.connection() as conn:
+            # Locking the current attempt serializes intent against cancel and
+            # recovery. A superseded or expired executor cannot start an effect.
+            task = self._locked_task(conn, owner_id, task_id)
+            if (task["status"] != "running" or str(task["run_id"]) != run_id
+                    or task["cancel_requested_at"] is not None):
+                raise StorageError("Попытка задачи больше не допускает новые операции.")
+            if task["lease_expires_at"] is not None:
+                active = conn.execute("SELECT %s>clock_timestamp() AS active", (task["lease_expires_at"],)).fetchone()["active"]
+                if not active:
+                    raise StorageError("Lease исполнителя истекла.")
             conn.execute("INSERT INTO assistant_lab.operations(id,task_id,run_id,owner_id,tool,arguments) "
                          "VALUES(%s::uuid,%s::uuid,%s::uuid,%s,%s,%s::jsonb)",
                          (operation_id, task_id, run_id, owner_id, tool, encoded))

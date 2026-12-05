@@ -95,8 +95,16 @@ def main(argv: list[str] | None = None) -> int:
     get.add_argument("task_id")
     usage = sub.add_parser("usage")
     usage.add_argument("task_id")
-    cancel = sub.add_parser("cancel", help="Отменить ещё не начатую задачу")
+    cancel = sub.add_parser("cancel", help="Отменить задачу или запросить остановку текущей попытки")
     cancel.add_argument("task_id")
+    answer = sub.add_parser("answer", help="Ответить на уточнение waiting_input с сохранением ID задачи")
+    answer.add_argument("task_id")
+    answer.add_argument("text")
+    inputs = sub.add_parser("inputs", help="Показать уточнения и ответы владельца")
+    inputs.add_argument("task_id")
+    recover = sub.add_parser("recover", help="Отметить потерянные попытки прерванными без переисполнения")
+    recover.add_argument("--include-legacy", action="store_true",
+                         help="Также старые running без lease; сначала остановите прежние worker")
     dashboard = sub.add_parser("dashboard", help="Вывести HTML снимок метаданных в stdout")
     dashboard.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
@@ -156,9 +164,21 @@ def main(argv: list[str] | None = None) -> int:
                 def executor(task, history):
                     return "Получено (тест без LLM)."
             if args.loop:
+                unavailable = False
                 while True:
-                    if service.tick(executor, owner_id=args.owner) is None:
-                        time.sleep(1)
+                    try:
+                        task = service.tick(executor, owner_id=args.owner)
+                        if unavailable:
+                            print("Соединение с очередью восстановлено.", file=sys.stderr, flush=True)
+                        unavailable = False
+                        if task is None:
+                            time.sleep(1)
+                    except StorageError:
+                        if not unavailable:
+                            print("Очередь временно недоступна. Worker повторит подключение; действия не переигрываются.",
+                                  file=sys.stderr, flush=True)
+                        unavailable = True
+                        time.sleep(3)
             task = service.tick(executor, owner_id=args.owner)
             output = asdict(task) if task else {"status": "idle"}
         elif args.action == "tasks":
@@ -166,7 +186,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "task":
             output = asdict(store.get_task(args.owner, args.task_id))
         elif args.action == "cancel":
-            output = asdict(store.cancel_queued(args.owner, args.task_id))
+            output = asdict(service.cancel(args.owner, args.task_id))
+        elif args.action == "answer":
+            output = asdict(service.answer(args.owner, args.task_id, args.text))
+        elif args.action == "inputs":
+            output = store.task_inputs(args.owner, args.task_id)
+        elif args.action == "recover":
+            from .runtime import recover_lost_task
+            output = [{**asdict(task), "container_cleanup": recover_lost_task(task)}
+                      for task in service.recover(args.owner, include_legacy=args.include_legacy)]
         elif args.action == "dashboard":
             from .dashboard import render_dashboard
             print(render_dashboard(store.dashboard(args.owner, args.limit)))

@@ -132,6 +132,49 @@ class DockerContractTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("ASSISTANT_SANDBOX_DOCKER_TESTS") == "1",
                      "Opt-in: requires already running Docker and manually built sandbox image")
 class RealDockerSandboxTests(unittest.TestCase):
+    def test_agent_commits_and_reads_history_in_next_container(self):
+        from assistant_lab.agent import AgentRunner
+        from assistant_lab.events import EventLog
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "project"
+            source.mkdir()
+            (source / "README.md").write_text("original", encoding="utf-8")
+            manager = SnapshotManager(root / "snapshots")
+            snapshot = manager.create(source, mode="edit", git=True)
+            tools = SandboxToolSet(DockerSandbox(manager, snapshot.task_id))
+            calls = iter([("git_switch", {"branch": "demo", "create": True}),
+                          ("write_file", {"path": "result.txt", "content": "done", "expected_sha256": "missing"}),
+                          ("git_stage", {"path": "result.txt"}), ("git_commit", {"message": "Record result"}),
+                          ("git_log", {})])
+            observed = []
+
+            class Model:
+                def complete(self, messages, definitions):
+                    if messages[-1]["role"] == "tool":
+                        observed.append(json.loads(messages[-1]["content"]))
+                    call = next(calls, None)
+                    if call is None:
+                        return {"role": "assistant", "content": "Готово."}
+                    name, args = call
+                    return {"role": "assistant", "tool_calls": [{"id": name, "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            with manager.lease(snapshot.task_id):
+                result = AgentRunner(Model(), tools, EventLog(root / "events.jsonl")).run("Создай коммит и проверь историю")
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(len(observed), 5)
+            self.assertTrue(all(r["ok"] for r in observed), observed)
+            self.assertIn("Record result", observed[-1]["stdout"])
+            self.assertIn("Initial snapshot", observed[-1]["stdout"])
+            self.assertIn("result.txt", str(manager.diff(snapshot.task_id)))
+            self.assertEqual([p.name for p in source.iterdir()], ["README.md"])
+            readonly = manager.create(source, mode="read", git=True)
+            backend = DockerSandbox(manager, readonly.task_id)
+            self.assertTrue(SandboxToolSet(backend).execute("git_status", {})["ok"])
+            self.assertFalse(backend.shell("git commit --allow-empty -m denied")["ok"])
+
     def test_real_bash_pwsh_file_tools_and_source_isolation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

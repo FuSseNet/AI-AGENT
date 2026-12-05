@@ -33,7 +33,7 @@ class ChatMemoryContextTests(unittest.TestCase):
         gateway.complete.side_effect = complete
         executor = TaskExecutor(cfg, store)
         executor._memory = Mock(return_value=memory)
-        task = SimpleNamespace(id="task", run_id="run", owner_id="owner-a", metadata={},
+        task = SimpleNamespace(id="task", run_id="run", owner_id="owner-a", conversation_id="chat-a", metadata={},
                                goal="Какая система сборки у Atlas?")
         history = [{"role": "user", "content": "Старый вопрос"},
                    {"role": "assistant", "content": "Старый ответ"}]

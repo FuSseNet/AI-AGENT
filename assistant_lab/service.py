@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from threading import Event, Thread
 
 from .storage import Conversation, PostgresStore, StorageError, Task, _json, checked_text
 from .telemetry import span
+from .task_control import ExecutionControl, TaskStopped, checkpoint
 
 
 @dataclass(frozen=True)
@@ -24,9 +26,15 @@ class ExecutionOutcome:
 
 
 class AssistantService:
-    def __init__(self, store: PostgresStore, *, tracing=None):
+    def __init__(self, store: PostgresStore, *, tracing=None,
+                 lease_seconds: int = 30, heartbeat_seconds: float = 5):
+        if (type(lease_seconds) is not int or not 2 <= lease_seconds <= 3600
+                or isinstance(heartbeat_seconds, bool) or not isinstance(heartbeat_seconds, (int, float))
+                or not 0 < heartbeat_seconds <= lease_seconds / 3):
+            raise StorageError("Heartbeat должен быть положительным и не больше трети lease.")
         self.store = store
         self.tracing = tracing
+        self.lease_seconds, self.heartbeat_seconds = lease_seconds, heartbeat_seconds
 
     def bind_snapshot(self, owner, cid, sid, manager):
         if sid is not None:
@@ -66,26 +74,72 @@ class AssistantService:
     def list_tasks(self, owner_id: str, limit: int = 20) -> list[Task]:
         return self.store.list_tasks(owner_id, limit)
 
+    def cancel(self, owner_id: str, task_id: str) -> Task:
+        return self.store.request_cancel(owner_id, task_id)
+
+    def answer(self, owner_id: str, task_id: str, text: str) -> Task:
+        """Reply to an explicit waiting_input task; permissions remain unchanged."""
+        return self.store.resume_task(owner_id, task_id, text)
+
+    def recover(self, owner_id: str | None = None, *, executor=None,
+                include_legacy: bool = False) -> list[Task]:
+        recovered = self.store.recover_expired(owner_id, include_legacy=include_legacy)
+        if executor is not None and callable(getattr(executor, "recover", None)):
+            for task in recovered:
+                executor.recover(task)
+        return recovered
+
+    @contextmanager
+    def _watch(self, task: Task, guard):
+        def check():
+            guard.check()
+            return self.store.heartbeat(task.owner_id, task.id, task.run_id,
+                                        lease_seconds=self.lease_seconds)
+
+        control = ExecutionControl(checker=check, run_id=task.run_id, task_id=task.id)
+        stopped = Event()
+
+        def heartbeat():
+            while not stopped.wait(self.heartbeat_seconds):
+                try:
+                    control.checkpoint()
+                except TaskStopped:
+                    return
+
+        worker = Thread(target=heartbeat, daemon=True, name="assistant-task-heartbeat")
+        with control.activate():
+            worker.start()
+            try:
+                yield control
+            finally:
+                stopped.set()
+                worker.join(timeout=3)
+
     def tick(self, executor: Callable[[Task, list[dict]], str | ExecutionOutcome],
              owner_id: str | None = None) -> Task | None:
-        task = self.store.claim_task(owner_id)
+        self.recover(owner_id, executor=executor)
+        task = self.store.claim_task(owner_id, lease_seconds=self.lease_seconds)
         if task is None:
             return None
-        with self.tracing.activate() if self.tracing else nullcontext():
-            with span("task.lifecycle", attributes={"task_id": task.id, "run_id": task.run_id}) as trace:
-                result = self._perform(task, executor)
-                trace.set(status=result.status)
-                trace.set_status("failed" if result.status == "failed" else "completed")
-                return result
+        with self.store.run_guard(task.owner_id, task.id, task.run_id) as guard:
+            if not guard:
+                raise StorageError("Попытка уже исполняется или потеряла право выполнения.")
+            with self._watch(task, guard), self.tracing.activate() if self.tracing else nullcontext():
+                with span("task.lifecycle", attributes={"task_id": task.id, "run_id": task.run_id}) as trace:
+                    result = self._perform(task, executor)
+                    trace.set(status=result.status)
+                    trace.set_status("completed" if result.status == "completed" else "failed")
+                    return result
 
     def _perform(self, task: Task, executor) -> Task:
         try:
             # The executor adds the new user goal to its own model context.
             # Persist it here, but supply only the preceding dialog to avoid a
             # duplicate and to keep still-queued goals out of the conversation.
-            history = self.store.history(task.owner_id, task.conversation_id)
-            self.store.append_message(task.owner_id, task.conversation_id, "user", task.goal)
+            checkpoint()
+            history, current_input = self.store.prepare_attempt(task.owner_id, task.id, task.run_id)
             output = executor(task, history)
+            checkpoint()
             if isinstance(output, str):
                 output = ExecutionOutcome("completed", output)
             if not isinstance(output, ExecutionOutcome) or output.status not in {
@@ -99,6 +153,14 @@ class AssistantService:
                 _json(output.result)
             if output.error_code is not None:
                 checked_text(output.error_code, "Код ошибки", 128)
+        except TaskStopped as stopped:
+            status = "canceled" if stopped.reason == "canceled" else "interrupted"
+            text = ("Поручение отменено. Уже выполненные действия не откатываются автоматически."
+                    if status == "canceled" else
+                    "Попытка остановлена после потери связи или права выполнения. Проверьте журнал операций.")
+            return self.store.finish_task(task.owner_id, task.id, status, {"text": text},
+                                          "cancel_requested" if status == "canceled" else "worker_lease_lost",
+                                          expected_run_id=task.run_id, assistant_text=text)
         except KeyboardInterrupt:
             self.store.finish_task(task.owner_id, task.id, "interrupted", error_code="worker_interrupted",
                                    expected_run_id=task.run_id)

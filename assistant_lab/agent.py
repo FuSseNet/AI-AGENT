@@ -10,6 +10,7 @@ from typing import Callable, Protocol
 from .events import EventLog
 from .providers import ModelError
 from .telemetry import span
+from .task_control import checkpoint
 
 
 SYSTEM_PROMPT = """Ты персональный ассистент. Выполняй поручение владельца с помощью доступных инструментов.
@@ -175,6 +176,7 @@ class AgentRunner:
         used_ids: set[str] = set()
 
         while steps < self.max_steps:
+            checkpoint()
             # Набор операций может измениться после загрузки скилла. Модель
             # может запросить лишь инструменты, описанные в этом обращении.
             definitions = self.tools.definitions
@@ -192,6 +194,7 @@ class AgentRunner:
                 with span("agent.step", attributes={"step": steps}):
                     prepared = self.context_manager.prepare(messages, definitions) if self.context_manager else messages
                     raw = self.model.complete(prepared, definitions)
+                    checkpoint()
                     messages = prepared
             except ModelError as error:
                 self.log.emit("model_failed", step=steps, status="failed")
@@ -212,6 +215,7 @@ class AgentRunner:
 
             used_ids.update(call["id"] for call in calls)
             for call in calls:
+                checkpoint()
                 if tool_calls >= self.max_tool_calls:
                     return finish("limit_reached", "Достигнут лимит вызовов инструментов. Поручение не завершено.")
                 tool_calls += 1
@@ -241,6 +245,7 @@ class AgentRunner:
                         try:
                             with span("tool.execute", kind="TOOL", attributes={"tool": logged_name}) as trace:
                                 result = self.tools.execute(name, arguments)
+                                checkpoint()
                                 ok = isinstance(result, dict) and result.get("ok") is True
                                 trace.set(ok=ok)
                                 trace.set_status("completed" if ok else "failed")

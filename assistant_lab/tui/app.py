@@ -25,6 +25,8 @@ from .snapshot_picker import SnapshotPicker
 from .snapshot_changes import SnapshotChanges
 from textual.widgets import Static
 from .telegram_panel import TelegramControl, TelegramPanel
+from .reminder_panel import ReminderPanel
+from .reminder_list import ReminderList
 
 
 class ChatApp(App):
@@ -100,6 +102,7 @@ class ChatApp(App):
             self.workspace_id = None
             self.chat.files.files = []
             self.chat.query_one("#snapshot", Static).update("")
+            self.chat.query_one("#snapshot", Static).display = False
         field.focus()
 
     async def sync_view(self):
@@ -128,6 +131,7 @@ class ChatApp(App):
             if not self._view_available() or self.current != cid:
                 return
             self.chat.query_one("#snapshot", Static).update(label)
+            self.chat.query_one("#snapshot", Static).display = bool(sid)
             self.workspace_revision = row.get("snapshot_revision", 0)
             self.workspace_id = sid
             files = await asyncio.to_thread(catalog, self.service.store, self.owner, cid) if sid else []
@@ -184,6 +188,10 @@ class ChatApp(App):
                 yield SystemCommand("Изменения снимка", "Посмотреть diff и применить изменения",
                                     self.action_snapshot_changes)
             yield SystemCommand("Выбрать снимок sandbox", "Рабочая область этого разговора", self.action_snapshot)
+            yield SystemCommand("Активные напоминания", "Посмотреть и отменить напоминания этого чата",
+                                self.action_reminder_list)
+            yield SystemCommand("Создать напоминание", "Доставить в Telegram-тему текущего разговора",
+                                self.action_reminder)
             yield SystemCommand("Переименовать чат", "Задать название текущему разговору", self.action_rename_chat)
 
     def action_snapshot_changes(self):
@@ -205,6 +213,14 @@ class ChatApp(App):
 
         self.push_screen(SnapshotPicker(self.snapshot_manager), selected)
 
+    def action_reminder(self):
+        if self.current and not isinstance(self.screen, ReminderPanel):
+            self.push_screen(ReminderPanel(self.service.store, self.owner, self.current))
+
+    def action_reminder_list(self):
+        if self.current and not isinstance(self.screen, ReminderList):
+            self.push_screen(ReminderList(self.service.store, self.owner, self.current))
+
     def action_telegram(self):
         if not isinstance(self.screen, TelegramPanel):
             self.push_screen(TelegramPanel(self.telegram, self.owner, self.current))
@@ -224,6 +240,8 @@ class ChatApp(App):
             self.draft_revisions.pop(self.current, None)
 
     async def pick_attachment(self):
+        if not self._view_available():
+            return
         cid = self.current
         field = self.chat.field
         span = field.file_span
@@ -235,6 +253,8 @@ class ChatApp(App):
             proc = await asyncio.create_subprocess_exec(sys.executable, "-X", "utf8", "-c", script,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             output, _ = await proc.communicate()
+            if not self._view_available():
+                return
             if proc.returncode:
                 self.notices.error("Не удалось открыть диалог выбора файла. Требуется Tk и графический сеанс.")
                 return
@@ -242,11 +262,14 @@ class ChatApp(App):
             if not path or self.current != cid:
                 return
             row = await asyncio.to_thread(attach, self.service.store, self.owner, cid, path)
+            if not self._view_available():
+                return
             if self.current == cid and field.value == draft and span:
                 field.replace_file(f"/inputs/{row['id']}/{row['name']}", span)
             await self.sync_view()
         except (OSError, StorageError, SandboxError) as error:
-            self.notices.error(str(error))
+            if self._view_available():
+                self.notices.error(str(error))
 
     def action_chats(self):
         if self.current:

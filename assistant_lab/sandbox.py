@@ -16,12 +16,15 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import stat
 import subprocess
 import threading
 import time
 from typing import Iterator
 import uuid
+
+from .task_control import TaskStopped, checkpoint, current_control
 
 from .file_policy import _credential_file, hidden_name_allowed, ignored_directory, is_hidden
 
@@ -35,6 +38,13 @@ _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
 
 class SandboxError(ValueError):
     """An expected controller error, safe to show without raw subprocess output."""
+
+
+class SandboxCleanupUnconfirmed(TaskStopped):
+    """The work copy stays leased until the owner checks the remaining process."""
+    def __init__(self):
+        super().__init__("lease_lost")
+        self.args = ("Остановка контейнера не подтверждена; рабочая копия остаётся заблокированной.",)
 
 
 @dataclass(frozen=True)
@@ -218,6 +228,7 @@ class Snapshot:
     baseline: dict[str, dict]
     includes: tuple[str, ...] = ()
     excludes: tuple[str, ...] = ()
+    git: bool = False
 
     @property
     def work(self) -> Path:
@@ -271,11 +282,13 @@ class SnapshotManager:
                 "limits": asdict(limits)}
 
     def create(self, source: Path, *, mode: str = "read", task_id: str | None = None,
-               limits: SnapshotLimits | None = None,
+               limits: SnapshotLimits | None = None, git: bool = False,
                include: list[str] | tuple[str, ...] | None = None,
                exclude: list[str] | tuple[str, ...] | None = None) -> Snapshot:
         if mode not in {"read", "edit"}:
             raise SandboxError("Профиль должен быть read или edit.")
+        if type(git) is not bool:
+            raise SandboxError("Git-профиль должен быть логическим значением.")
         task_id = "task-" + uuid.uuid4().hex if task_id is None else task_id
         self._validate_id(task_id)
         preview = self.preview(source, limits, include=include, exclude=exclude)
@@ -309,6 +322,20 @@ class SnapshotManager:
                    "created_at": datetime.now(timezone.utc).isoformat(), "baseline": manifest,
                    "excluded": preview["excluded"], "exclusion_reasons": preview["exclusion_reasons"],
                    "include": preview["include"], "exclude": preview["exclude"]}
+        if git:
+            metadata = destination / "git"
+            metadata.mkdir()
+            os.chmod(metadata, 0o777)
+            snapshot = Snapshot(task_id, destination, source, mode, limits, manifest, git=True)
+            try:
+                DockerSandbox(self, task_id).initialize_git(snapshot)
+            except (SandboxError, OSError, KeyboardInterrupt):
+                # This invocation created the directory exclusively and has not published a profile.
+                _directory_chain(destination)
+                if destination.resolve().parent == self.root.resolve():
+                    shutil.rmtree(destination)
+                raise
+            profile["git"] = True
         _json_write(destination / "profile.json", profile)
         return self.load(task_id)
 
@@ -342,9 +369,14 @@ class SnapshotManager:
                 if _matches(rel, excludes) or includes and not _matches(rel, includes):
                     raise ValueError()
             _directory_chain(directory / "work")
+            git = profile.get("git", False)
+            if type(git) is not bool:
+                raise ValueError()
+            if git:
+                _directory_chain(directory / "git")
         except (KeyError, TypeError, json.JSONDecodeError, UnicodeError, ValueError):
             raise SandboxError("Некорректный или незавершённый профиль snapshot.") from None
-        return Snapshot(task_id, directory, source, profile["mode"], limits, baseline, includes, excludes)
+        return Snapshot(task_id, directory, source, profile["mode"], limits, baseline, includes, excludes, git)
 
     @contextmanager
     def locked(self, task_id: str) -> Iterator[Snapshot]:
@@ -393,23 +425,28 @@ class SnapshotManager:
             descriptor = os.open(path, flags, 0o600)
         except FileExistsError:
             raise SandboxError("Snapshot занят или осталась lease после аварии. Проверьте запуск перед явным unlock.") from None
+        retain = False
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(json.dumps({"token": token, "pid": os.getpid(),
                                          "created_at": datetime.now(timezone.utc).isoformat()}).encode("utf-8"))
             yield snapshot
+        except SandboxCleanupUnconfirmed:
+            retain = True
+            raise
         finally:
             # Never remove a replacement marker belonging to another executor.
-            try:
-                marker = json.loads(_read_regular(path, 4096))
-            except FileNotFoundError:
-                marker = None
-            except (ValueError, UnicodeError):
-                raise SandboxError("Lease повреждена; требуется проверка владельцем.") from None
-            if marker is not None:
-                if not isinstance(marker, dict) or marker.get("token") != token:
-                    raise SandboxError("Lease заменена; чужая блокировка не удалена.")
-                path.unlink()
+            if not retain:
+                try:
+                    marker = json.loads(_read_regular(path, 4096))
+                except FileNotFoundError:
+                    marker = None
+                except (ValueError, UnicodeError):
+                    raise SandboxError("Lease повреждена; требуется проверка владельцем.") from None
+                if marker is not None:
+                    if not isinstance(marker, dict) or marker.get("token") != token:
+                        raise SandboxError("Lease заменена; чужая блокировка не удалена.")
+                    path.unlink()
 
     def unlock(self, task_id: str, *, confirm: bool = False) -> dict:
         """Explicit owner recovery; the caller must establish no executor lives."""
@@ -634,12 +671,24 @@ class DockerSandbox:
         if type(max_output) is not int or not 1024 <= max_output <= 262144:
             raise SandboxError("Недопустимый лимит вывода.")
         self.manager, self.task_id, self.docker = manager, task_id, docker
-        self.timeout, self.max_output, self.cancel = timeout, max_output, cancel
-        manager.load(task_id)
+        control = current_control()
+        self.timeout, self.max_output = timeout, max_output
+        self.cancel = cancel if cancel is not None else control.cancel_event if control else None
+        manager._validate_id(task_id)
+
+    def initialize_git(self, snapshot: Snapshot) -> None:
+        result = self._run_container(snapshot, ["/bin/bash", "-ec",
+            "git init -q -b main && git add -f -A -- . && git commit -q --allow-empty -m 'Initial snapshot'"],
+            initialize_git=True)
+        if result.exit_code != 0 or result.output_limited or result.timed_out or result.canceled:
+            raise SandboxError("Не удалось инициализировать Git в sandbox.")
+
 
     def _image(self) -> str:
+        checkpoint()
         result = _process([self.docker, "image", "inspect", "--format", "{{.Id}} {{.Os}}", APPROVED_IMAGE],
                           timeout=10, max_output=4096, cancel=self.cancel)
+        checkpoint()
         parts = result.stdout.strip().split()
         if (result.exit_code != 0 or len(parts) != 2 or parts[1] != "linux"
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", parts[0])):
@@ -648,42 +697,90 @@ class DockerSandbox:
         return parts[0]
 
     def _execute(self, command: list[str], data: bytes = b"") -> CommandResult:
+        checkpoint()
         with self.manager.locked(self.task_id) as snapshot:
-            if self.cancel and self.cancel.is_set():
-                return CommandResult(None, "", "", canceled=True)
-            image = self._image()
-            work = str(snapshot.work)
-            if any(c in work for c in ",\n\r"):
-                raise SandboxError("Путь mount содержит неподдерживаемый символ.")
-            name = "assistant-lab-" + uuid.uuid4().hex
-            mount = f"type=bind,source={work},target=/work" + (",readonly" if snapshot.mode == "read" else "")
-            extra = []
-            if self.inputs is not None:
-                _directory_chain(self.inputs)
-                if any(c in str(self.inputs) for c in ",\n\r"):
-                    raise SandboxError("Недопустимый путь каталога вложений.")
-                extra = ["--mount", f"type=bind,source={self.inputs},target=/inputs,readonly"]
-            argv = [self.docker, "create", "-i", "--name", name, "--network=none", "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64",
-                    "--memory=256m", "--memory-swap=256m", "--cpus=1", "--user=10001:10001",
-                    "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--mount", mount,
-                    *extra, "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
-                    "--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--entrypoint", command[0], image,
-                    *command[1:]]
-            def cleanup():
+            return self._run_container(snapshot, command, data)
+
+    def _run_container(self, snapshot: Snapshot, command: list[str], data: bytes = b"", *,
+                       initialize_git: bool = False) -> CommandResult:
+        if self.cancel and self.cancel.is_set():
+            return CommandResult(None, "", "", canceled=True)
+        image = self._image()
+        work = str(snapshot.work)
+        if any(c in work for c in ",\n\r"):
+            raise SandboxError("Путь mount содержит неподдерживаемый символ.")
+        name = "assistant-lab-" + uuid.uuid4().hex
+        mount = f"type=bind,source={work},target=/work" + (",readonly" if snapshot.mode == "read" else "")
+        extra = []
+        if self.inputs is not None:
+            _directory_chain(self.inputs)
+            if any(c in str(self.inputs) for c in ",\n\r"):
+                raise SandboxError("Недопустимый путь каталога вложений.")
+            extra = ["--mount", f"type=bind,source={self.inputs},target=/inputs,readonly"]
+        git_args = []
+        if snapshot.git:
+            metadata = snapshot.directory / "git"
+            _directory_chain(metadata)
+            if any(c in str(metadata) for c in ",\n\r"):
+                raise SandboxError("Недопустимый путь Git снимка.")
+            readonly = ",readonly" if snapshot.mode == "read" and not initialize_git else ""
+            git_args = ["--mount", f"type=bind,source={metadata},target=/snapshot-git{readonly}"]
+            settings = ("GIT_DIR=/snapshot-git", "GIT_WORK_TREE=/work", "GIT_OPTIONAL_LOCKS=0",
+                        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+                        "GIT_ATTR_NOSYSTEM=1", "GIT_AUTHOR_NAME=Mayak", "GIT_AUTHOR_EMAIL=mayak@sandbox.invalid",
+                        "GIT_COMMITTER_NAME=Mayak", "GIT_COMMITTER_EMAIL=mayak@sandbox.invalid")
+            for setting in settings:
+                git_args.extend(["--env", setting])
+            overrides = {"safe.directory": "/work", "core.hooksPath": "/dev/null", "core.fsmonitor": "false",
+                         "core.attributesFile": "/dev/null", "protocol.allow": "never", "credential.helper": ""}
+            git_args.extend(["--env", f"GIT_CONFIG_COUNT={len(overrides)}"])
+            for n, (key, value) in enumerate(overrides.items()):
+                git_args.extend(["--env", f"GIT_CONFIG_KEY_{n}={key}", "--env", f"GIT_CONFIG_VALUE_{n}={value}"])
+        argv = [self.docker, "create", "-i", "--name", name, "--network=none", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64",
+                "--memory=256m", "--memory-swap=256m", "--cpus=1", "--user=10001:10001",
+                "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--mount", mount,
+                *extra, *git_args, "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                "--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--entrypoint", command[0], image,
+                *command[1:]]
+        control = current_control()
+        if control is not None:
+            labels = []
+            for key, value in (("run_id", control.run_id), ("task_id", control.task_id)):
                 try:
-                    _process([self.docker, "rm", "-f", name], timeout=10, max_output=4096)
-                except SandboxError:
-                    pass
+                    identifier = str(uuid.UUID(value))
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                labels.extend(["--label", f"assistant_lab.{key}={identifier}"])
+            argv[2:2] = labels
+        def cleanup():
             try:
-                created = _process(argv, timeout=15, max_output=4096, cancel=self.cancel)
-                if created.exit_code != 0 or created.timed_out or created.output_limited or created.canceled:
-                    raise SandboxError("Docker не создал изолированный контейнер.")
-                return _process([self.docker, "start", "-a", "-i", name], data=data,
-                                timeout=self.timeout, max_output=self.max_output,
-                                cancel=self.cancel, stop=cleanup)
-            finally:
-                cleanup()
+                removed = _process([self.docker, "rm", "-f", name], timeout=10, max_output=4096)
+                if (removed.exit_code == 0 and not (removed.timed_out or removed.output_limited or removed.canceled)):
+                    return True
+                # A failed create, or a previous cleanup, can leave no container.
+                # Confirm absence; daemon failure is never interpreted as success.
+                remaining = _process([self.docker, "ps", "-a", "--format", "{{.Names}}",
+                                      "--filter", f"name=^{name}$"], timeout=10, max_output=4096)
+                return (remaining.exit_code == 0 and not remaining.stdout.strip()
+                        and not (remaining.timed_out or remaining.output_limited or remaining.canceled))
+            except SandboxError:
+                return False
+        try:
+            checkpoint()
+            created = _process(argv, timeout=15, max_output=4096, cancel=self.cancel)
+            checkpoint()
+            if created.exit_code != 0 or created.timed_out or created.output_limited or created.canceled:
+                raise SandboxError("Docker не создал изолированный контейнер.")
+            result = _process([self.docker, "start", "-a", "-i", name], data=data,
+                              timeout=self.timeout, max_output=self.max_output,
+                              cancel=self.cancel, stop=cleanup)
+        finally:
+            if not cleanup():
+                raise SandboxCleanupUnconfirmed() from None
+        checkpoint()
+        return result
+
 
     def shell(self, command: str, *, shell: str = "bash") -> dict:
         if not isinstance(command, str) or not command.strip() or len(command) > 16384 or "\x00" in command:
@@ -695,6 +792,11 @@ class DockerSandbox:
         else:
             raise SandboxError("Поддерживаются только bash и pwsh.")
         result = self._execute(argv)
+        return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
+                **asdict(result)}
+
+    def git_command(self, arguments: list[str]) -> dict:
+        result = self._execute(["git", "--no-pager", "--literal-pathspecs", *arguments])
         return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
                 **asdict(result)}
 
@@ -716,3 +818,25 @@ class DockerSandbox:
             return value
         except (ValueError, RecursionError):
             return {"ok": False, "error": "invalid_container_response"}
+
+
+def cleanup_run_containers(run_id: str, *, docker: str = "docker") -> bool:
+    """Remove only bounded, validated containers labeled with one lost attempt."""
+    try:
+        run_id = str(uuid.UUID(run_id))
+    except (ValueError, TypeError, AttributeError):
+        raise SandboxError("Для очистки нужен корректный ID попытки.") from None
+    try:
+        listed = _process([docker, "ps", "-a", "-q", "--no-trunc", "--filter",
+                           f"label=assistant_lab.run_id={run_id}"], timeout=10, max_output=8192)
+        if (listed.exit_code != 0 or listed.timed_out or listed.output_limited or listed.canceled):
+            return False
+        ids = listed.stdout.split()
+        if len(ids) > 64 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in ids):
+            return False
+        if not ids:
+            return True
+        removed = _process([docker, "rm", "-f", *ids], timeout=15, max_output=8192)
+        return removed.exit_code == 0 and not (removed.timed_out or removed.output_limited or removed.canceled)
+    except SandboxError:
+        return False

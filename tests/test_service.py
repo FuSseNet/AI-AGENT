@@ -1,6 +1,7 @@
 """Service contract tests with a store double; persistence is tested separately."""
 
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import unittest
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ from uuid import uuid4
 
 from assistant_lab.service import AssistantService, ExecutionOutcome
 from assistant_lab.storage import PostgresStore, Task
+from assistant_lab.task_control import current_control
 
 
 class ServiceTests(unittest.TestCase):
@@ -19,13 +21,24 @@ class ServiceTests(unittest.TestCase):
         self.store.claim_task.return_value = self.task
         self.store.history.return_value = [{"role": "user", "content": "Раньше"},
                                            {"role": "assistant", "content": "Прошлый ответ"}]
+        self.store.recover_expired.return_value = []
+        self.store.heartbeat.return_value = {"active": True, "cancel_requested": False}
+        self.store.prepare_attempt.return_value = (self.store.history.return_value, self.task.goal)
+        self.guard = Mock()
+        @contextmanager
+        def guarded(*args):
+            yield self.guard
+        self.store.run_guard.side_effect = guarded
         self.store.finish_task.side_effect = lambda owner, task_id, status, result=None, error_code=None, **kw: replace(
             self.task, status=status, result=result, error_code=error_code)
         self.service = AssistantService(self.store)
 
     def test_executor_gets_previous_history_without_duplicate_goal(self):
         events = []
-        self.store.append_message.side_effect = lambda *a, **k: events.append("persist_user")
+        def prepare(*args):
+            events.append("persist_user")
+            return self.store.history.return_value, self.task.goal
+        self.store.prepare_attempt.side_effect = prepare
 
         def execute(task, history):
             self.assertEqual(task, self.task)
@@ -35,7 +48,7 @@ class ServiceTests(unittest.TestCase):
 
         done = self.service.tick(execute, "owner")
         self.assertEqual(done.status, "completed")
-        self.store.append_message.assert_called_once_with("owner", self.task.conversation_id, "user", self.task.goal)
+        self.store.prepare_attempt.assert_called_once_with("owner", self.task.id, self.task.run_id)
         self.store.finish_task.assert_called_once_with(
             "owner", self.task.id, "completed", {"text": "Готово"}, None,
             expected_run_id=self.task.run_id, assistant_text="Готово")
@@ -47,6 +60,7 @@ class ServiceTests(unittest.TestCase):
         execute.assert_not_called()
         self.store.history.assert_not_called()
         self.store.append_message.assert_not_called()
+        self.store.prepare_attempt.assert_not_called()
 
     def test_failed_executor_does_not_store_exception_or_retry(self):
         executor = Mock(side_effect=RuntimeError("Authorization: SECRET"))
@@ -77,6 +91,25 @@ class ServiceTests(unittest.TestCase):
                 self.store.finish_task.reset_mock()
                 done = self.service.tick(Mock(return_value=value))
                 self.assertEqual(done.status, "failed")
+
+    def test_cancel_after_executor_failure_is_not_saved_as_generic_failure(self):
+        def execute(task, history):
+            current_control().stop("canceled")
+            return ExecutionOutcome("failed", "Модель недоступна.")
+        done = self.service.tick(execute, "owner")
+        self.assertEqual(done.status, "canceled")
+        self.assertEqual(done.error_code, "cancel_requested")
+        self.assertNotIn("Модель недоступна", done.result["text"])
+
+    def test_lost_guard_stops_before_executor_or_input_persistence(self):
+        self.guard.check.side_effect = RuntimeError("PRIVATE_CONNECTION_DATA")
+        execute = Mock()
+        done = self.service.tick(execute, "owner")
+        self.assertEqual(done.status, "interrupted")
+        self.assertEqual(done.error_code, "worker_lease_lost")
+        self.store.prepare_attempt.assert_not_called()
+        execute.assert_not_called()
+        self.assertNotIn("PRIVATE_CONNECTION_DATA", str(self.store.finish_task.call_args))
 
 
 if __name__ == "__main__":
