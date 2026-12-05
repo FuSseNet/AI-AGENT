@@ -106,6 +106,14 @@ _DDL = (
            id uuid PRIMARY KEY, owner_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
            next_sequence bigint NOT NULL DEFAULT 0, UNIQUE(id, owner_id))""",
     "ALTER TABLE assistant_lab.conversations ADD COLUMN IF NOT EXISTS title text",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.reminders (
+           id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
+           due_at timestamptz NOT NULL, time_zone text NOT NULL, body text NOT NULL,
+           queued_at timestamptz,
+           FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id)
+           ON DELETE CASCADE)""",
+    """CREATE INDEX IF NOT EXISTS reminders_due ON assistant_lab.reminders(owner_id,due_at)
+           WHERE queued_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.tasks (
            id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
            goal text NOT NULL, status text NOT NULL CHECK(status IN

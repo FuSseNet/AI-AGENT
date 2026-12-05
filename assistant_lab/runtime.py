@@ -213,7 +213,11 @@ class TaskExecutor:
             return ExecutionOutcome("failed", "Неизвестный вид задачи.", "unknown_task_kind")
         if kind == "chat":
             from .tool_registry import ToolRegistry
-            available = []
+            from .reminders import ReminderTools
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            prompt += "\nТекущее время в Томске: " + datetime.now(ZoneInfo("Asia/Tomsk")).isoformat(timespec="minutes")
+            available = [ReminderTools(self.store, task.owner_id, task.conversation_id)]
             if cfg.values.get("ASSISTANT_EMBEDDING_MODEL"):
                 from .memory_tools import MemoryTools
                 memory = self._memory(gateway)

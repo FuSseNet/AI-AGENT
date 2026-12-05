@@ -33,6 +33,39 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")
 class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def test_overdue_reminder_after_restart(self):
+        from datetime import datetime, timedelta, timezone
+        from assistant_lab.reminders import ReminderTools
+        from assistant_lab.channels.telegram.delivery import deliver_one
+        url = os.environ["ASSISTANT_TEST_DATABASE_URL"]
+        store = PostgresStore(url)
+        store.initialize_schema()
+        owner, bot_id = str(uuid4()), uuid4().int % 2**50
+        with store.connection() as conn:
+            conn.execute((Path(__file__).resolve().parents[1] / "assistant_lab/channels/telegram/schema.sql").read_text())
+        self.addCleanup(self.clean, store, owner, bot_id)
+        cid = store.create_conversation(owner).id
+        args = {"when": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "text": "Взять документы"}
+        self.assertFalse(ReminderTools(store, "another", cid).execute("create_reminder", args)["ok"])
+        saved = ReminderTools(store, owner, cid).execute("create_reminder", args)
+        self.assertTrue(saved["ok"])
+        code = issue_link(store, owner, bot_id)
+        bot = AsyncMock()
+        bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=42)
+        with store.connection() as conn:
+            conn.execute("UPDATE assistant_lab.reminders SET due_at=now() WHERE id=%s", (saved["reminder_id"],))
+        self.assertFalse(await deliver_one(store, bot, owner))
+        receive(store, owner, bot_id, {"update_id": 1, "message": {
+            "chat": {"type": "private", "id": 12}, "from": {"id": 12}, "text": "/start "+code}})
+        restarted = PostgresStore(url)
+        while await deliver_one(restarted, bot, owner):
+            pass
+        sends = [c for c in bot.send_message.await_args_list if c.args[1] == "Напоминание: Взять документы"]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0].kwargs["message_thread_id"], 42)
+        self.assertFalse(sends[0].kwargs["disable_notification"])
+        self.assertFalse(await deliver_one(PostgresStore(url), bot, owner))
+
     async def test_shared_queue_delivery_and_replay(self):
         from assistant_lab.channels.telegram.delivery import deliver_one
         store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])

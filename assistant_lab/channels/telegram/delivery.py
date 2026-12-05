@@ -79,10 +79,29 @@ async def deliver(conn, bot, owner, chat, event):
                     raise
             else:
                 continue
-        sent = await bot.send_message(chat, part, message_thread_id=thread, disable_notification=True, reply_markup=markup)
+        sent = await bot.send_message(chat, part, message_thread_id=thread,
+                                      disable_notification=event.get("kind") != "reminder", reply_markup=markup)
         if task_id and index == 0:
             conn.execute("""INSERT INTO assistant_lab.tg_cards VALUES(%s,%s)
                 ON CONFLICT(task_id) DO UPDATE SET message_id=excluded.message_id""", (task_id, sent.message_id))
+
+
+def enqueue_due(conn, owner):
+    rows = conn.execute("""SELECT r.id,r.conversation_id,r.body,c.title FROM assistant_lab.reminders r
+        JOIN assistant_lab.conversations c ON c.id=r.conversation_id
+        JOIN assistant_lab.tg_owner o ON o.owner_id=r.owner_id AND o.user_id IS NOT NULL
+        WHERE r.owner_id=%s AND r.queued_at IS NULL AND r.due_at<=now()
+        ORDER BY r.due_at,r.id LIMIT 32 FOR UPDATE OF r SKIP LOCKED""", (owner,)).fetchall()
+    for row in rows:
+        cid = row["conversation_id"]
+        title = row["title"] or "Разговор " + str(cid)[:8]
+        conn.execute("""INSERT INTO assistant_lab.tg_topics(conversation_id,owner_id,title)
+            VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""", (cid, owner, title[:128]))
+        conn.execute("""INSERT INTO assistant_lab.tg_delivery(owner_id,payload)
+            VALUES(%s,jsonb_build_object('kind','reminder','conversation',%s::uuid,
+            'reminder',%s::uuid,'text',%s::text,'recover',true))""",
+                     (owner, cid, row["id"], "Напоминание: " + row["body"]))
+        conn.execute("UPDATE assistant_lab.reminders SET queued_at=now() WHERE id=%s", (row["id"],))
 
 
 async def deliver_one(store, bot, owner):
@@ -90,6 +109,7 @@ async def deliver_one(store, bot, owner):
         if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,921)) AS ok",
                             (owner,)).fetchone()["ok"]:
             return False
+        enqueue_due(conn, owner)
         row = conn.execute("""SELECT d.*,o.user_id FROM assistant_lab.tg_delivery d
             JOIN assistant_lab.tg_owner o USING(owner_id) WHERE owner_id=%s AND state='pending'
             ORDER BY id LIMIT 1 FOR UPDATE OF d""", (owner,)).fetchone()

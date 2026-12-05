@@ -16,6 +16,7 @@ from .chat_pane import ChatPane
 from .notifications import TextualNotices
 from .mock import mock_loop
 from .telegram_panel import TelegramControl, TelegramPanel
+from .reminder_panel import ReminderPanel
 
 
 class ChatApp(App):
@@ -125,7 +126,13 @@ class ChatApp(App):
         yield SystemCommand("К списку чатов", "Выбрать разговор", self.action_chats)
         yield SystemCommand("Telegram: подключить бота", "Запуск, ссылка привязки, состояние и остановка", self.action_telegram)
         if self.current:
+            yield SystemCommand("Создать напоминание", "Доставить в Telegram-тему текущего разговора",
+                                self.action_reminder)
             yield SystemCommand("Переименовать чат", "Задать название текущему разговору", self.action_rename_chat)
+
+    def action_reminder(self):
+        if self.current and not isinstance(self.screen, ReminderPanel):
+            self.push_screen(ReminderPanel(self.service.store, self.owner, self.current))
 
     def action_telegram(self):
         if not isinstance(self.screen, TelegramPanel):
