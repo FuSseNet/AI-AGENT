@@ -52,7 +52,7 @@ def secret(name):
         re.search(r'(?:^|_)(?:private_keys?|privatekeys?|api_keys?|apikeys?|service_account|serviceaccount)(?:_|$)',
                   re.sub(r'[.\-\s]+','_',stem))))
 
-def safe(value, directory=False):
+def safe(value, directory=False, root=ROOT):
     if value == '.' and directory:
         return ROOT
     if not isinstance(value,str) or not value or len(value)>1024 or PureWindowsPath(value).drive or PureWindowsPath(value).root:
@@ -64,9 +64,9 @@ def safe(value, directory=False):
             or part.split('.')[0].lower() in RESERVED or part.lower() in SKIP
             or part.startswith('.') and not hidden(part,is_dir) or not is_dir and secret(part)):
             fail('Path excluded')
-    path = ROOT.joinpath(*parts)
+    path = root.joinpath(*parts)
     for parent in [*reversed(path.parents),path]:
-        if parent == ROOT or ROOT in parent.parents:
+        if parent == root or root in parent.parents:
             if parent.exists() or parent.is_symlink():
                 info=parent.lstat()
                 if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
@@ -159,7 +159,9 @@ def run(request):
         return {'ok':True,'entries':entries,'truncated':truncated,'scanned':scanned}
     if operation=='read_file':
         if set(args)-{'path','start_line','max_lines','max_bytes'} or 'path' not in args: fail('Invalid read arguments')
-        path=safe(args['path']); start=args.get('start_line',1); maximum=args.get('max_lines',200)
+        value=args['path']
+        path=safe(value[8:],root=Path('/inputs')) if value.startswith('/inputs/') else safe(value)
+        start=args.get('start_line',1); maximum=args.get('max_lines',200)
         budget=args.get('max_bytes',16384)
         if (type(start)!=int or start<1 or type(maximum)!=int or not 1<=maximum<=500
             or type(budget)!=int or not 1<=budget<=16384): fail('Invalid fragment bounds')

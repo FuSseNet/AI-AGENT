@@ -28,6 +28,11 @@ class AssistantService:
         self.store = store
         self.tracing = tracing
 
+    def bind_snapshot(self, owner, cid, sid, manager):
+        if sid is not None:
+            manager.load(sid)
+        self.store.bind_snapshot(owner, cid, sid)
+
     def new_conversation(self, owner_id: str, title: str | None = None) -> Conversation:
         if title:
             return self.store.create_conversation(owner_id, title)

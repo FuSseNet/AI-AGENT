@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 import sys
 
-from .sandbox import DockerSandbox, SandboxError, SnapshotManager
+from .sandbox import DockerSandbox, SandboxError, SnapshotManager, snapshot_root
 
 
-DEFAULT_STORE = Path(__file__).resolve().parents[1] / "runs" / "sandboxes"
+DEFAULT_STORE = snapshot_root()
 
 
 def parser() -> argparse.ArgumentParser:

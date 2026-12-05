@@ -133,13 +133,17 @@ class TaskExecutor:
 
     def _run_task(self, task: Task, history: list[dict]) -> ExecutionOutcome:
         if task.metadata.get("kind") == "sandbox":
-            from .sandbox import SnapshotManager
-            manager = SnapshotManager(self.config.root / "runs" / "sandboxes")
+            from .sandbox import SnapshotManager, snapshot_root
+            manager = SnapshotManager(snapshot_root(self.config.root))
             with manager.lease(task.metadata["snapshot_id"]):
+                if task.metadata.get("attachment_ids"):
+                    from .attachments import task_inputs
+                    with task_inputs(self.store, task) as inputs:
+                        return self._execute(task, history, inputs=inputs)
                 return self._execute(task, history)
         return self._execute(task, history)
 
-    def _execute(self, task: Task, history: list[dict]) -> ExecutionOutcome:
+    def _execute(self, task: Task, history: list[dict], *, inputs=None) -> ExecutionOutcome:
         from .context import ContextManager
 
         cfg = self.config
@@ -191,16 +195,18 @@ class TaskExecutor:
             tools = SkillToolSet(files, SkillRegistry(DEFAULT_SKILLS_DIR), log, selected_name=selected)
             prompt = tools.system_prompt
         elif kind == "sandbox":
-            from .sandbox import SnapshotManager, DockerSandbox
+            from .sandbox import SnapshotManager, DockerSandbox, snapshot_root
             from .sandbox_tools import SandboxToolSet
             from .instructions import resolve_instructions
             from .instruction_tools import InstructionTools
-            manager = SnapshotManager(cfg.root / "runs" / "sandboxes")
+            manager = SnapshotManager(snapshot_root(cfg.root))
             snapshot_id = task.metadata["snapshot_id"]
             snapshot = manager.load(snapshot_id)
-            tools = SandboxToolSet(DockerSandbox(manager, snapshot_id),
+            tools = SandboxToolSet(DockerSandbox(manager, snapshot_id, inputs=inputs),
                                    read_budget=cfg.number("READ_BUDGET", 4096, 1_048_576))
             tools = InstructionTools(tools, snapshot.work)
+            if inputs:
+                prompt += "\nВыбранные файлы доступны для read_file по абсолютным путям /inputs из поручения."
             # Only the already approved copy is an instruction scope.
             instructions = resolve_instructions(snapshot.work)
             if instructions:

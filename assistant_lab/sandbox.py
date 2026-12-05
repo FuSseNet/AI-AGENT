@@ -224,6 +224,21 @@ class Snapshot:
         return self.directory / "work"
 
 
+def snapshot_root(project_root=None):
+    base = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+    return Path(os.environ.get("ASSISTANT_SNAPSHOT_STORE") or base / "runs" / "sandboxes")
+
+
+def snapshot_label(manager, sid):
+    if not sid:
+        return "Обычный чат"
+    try:
+        profile = manager.load(sid)
+    except (SandboxError, OSError):
+        return f"Снимок {sid} недоступен · выберите другой"
+    return f"Sandbox · {sid} · {profile.mode}" + (" · Git" if getattr(profile, "git", False) else "")
+
+
 class SnapshotManager:
     def __init__(self, root: Path):
         self.root = _abs(root)
@@ -422,10 +437,15 @@ class SnapshotManager:
                       "before_sha256": old["sha256"] if old else None, "after_sha256": digest,
                       "bytes": len(data) if data is not None else 0}
             before = b""
+            if not old and os.path.lexists(snapshot.source / rel):
+                change.update(conflict=True, diff="Новый путь уже существует в исходном проекте.")
+                changes.append(change)
+                continue
             if old:
                 try:
                     before = _read_regular(snapshot.source / rel, snapshot.limits.max_file_bytes)
-                    valid_baseline = _digest(before) == old["sha256"]
+                    change["source_sha256"] = _digest(before)
+                    valid_baseline = change["source_sha256"] == old["sha256"]
                 except (OSError, SandboxError):
                     valid_baseline = False
                 if not valid_baseline:
@@ -440,7 +460,9 @@ class SnapshotManager:
                 lines = list(difflib.unified_diff(before.decode("utf-8").splitlines(True),
                                                 (data or b"").decode("utf-8").splitlines(True),
                                                 fromfile="baseline/" + rel, tofile="work/" + rel))
-                change["diff"] = "".join(lines)[:65536]
+                change["added_lines"] = sum(line.startswith("+") for line in lines[2:])
+                change["removed_lines"] = sum(line.startswith("-") for line in lines[2:])
+                change["diff"] = "".join(line if line.endswith("\n") else line + "\n" for line in lines)[:65536]
             except UnicodeError:
                 change["diff"] = "Binary or large file; compare hashes and bytes."
             changes.append(change)
@@ -449,16 +471,24 @@ class SnapshotManager:
     def diff(self, task_id: str) -> dict:
         with self.locked(task_id) as snapshot:
             changes, ignored = self._changes(snapshot)
-            return {"task_id": task_id, "changes": changes, "excluded_work_paths": ignored}
+            return {"task_id": task_id, "mode": snapshot.mode, "changes": changes,
+                    "revision": self._diff_revision(changes), "excluded_work_paths": ignored}
+
+    @staticmethod
+    def _diff_revision(changes):
+        entries = [{k: v for k, v in change.items() if k != "diff"} for change in changes]
+        return _digest(json.dumps(entries, sort_keys=True).encode())
 
     def apply(self, task_id: str, *, confirm: bool = False, allow_new: bool = False,
-              allow_delete: bool = False) -> dict:
+              allow_delete: bool = False, expected_revision: str | None = None) -> dict:
         if confirm is not True:
             raise SandboxError("Применение требует явного --yes владельца.")
         with self.lease(task_id), self.locked(task_id) as snapshot:
             if snapshot.mode != "edit":
                 raise SandboxError("Профиль read не допускает применения изменений.")
             changes, ignored = self._changes(snapshot)
+            if expected_revision is not None and self._diff_revision(changes) != expected_revision:
+                return {"ok": False, "stale": True, "applied": []}
             # Preflight the complete set before the first source mutation.
             contents = {}
             for change in changes:
@@ -597,7 +627,8 @@ class DockerSandbox:
     """One short-lived container per operation; no build/pull/start-daemon helpers."""
     def __init__(self, manager: SnapshotManager, task_id: str, *, docker: str = "docker",
                  timeout: int = 30, max_output: int = 65536,
-                 cancel: threading.Event | None = None):
+                 cancel: threading.Event | None = None, inputs: Path | None = None):
+        self.inputs = inputs
         if type(timeout) is not int or not 1 <= timeout <= 120:
             raise SandboxError("Таймаут Docker должен быть от 1 до 120 секунд.")
         if type(max_output) is not int or not 1024 <= max_output <= 262144:
@@ -626,11 +657,17 @@ class DockerSandbox:
                 raise SandboxError("Путь mount содержит неподдерживаемый символ.")
             name = "assistant-lab-" + uuid.uuid4().hex
             mount = f"type=bind,source={work},target=/work" + (",readonly" if snapshot.mode == "read" else "")
+            extra = []
+            if self.inputs is not None:
+                _directory_chain(self.inputs)
+                if any(c in str(self.inputs) for c in ",\n\r"):
+                    raise SandboxError("Недопустимый путь каталога вложений.")
+                extra = ["--mount", f"type=bind,source={self.inputs},target=/inputs,readonly"]
             argv = [self.docker, "create", "-i", "--name", name, "--network=none", "--cap-drop=ALL",
                     "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64",
                     "--memory=256m", "--memory-swap=256m", "--cpus=1", "--user=10001:10001",
                     "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--mount", mount,
-                    "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                    *extra, "--workdir=/work", "--log-driver=none", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
                     "--env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "--entrypoint", command[0], image,
                     *command[1:]]
             def cleanup():

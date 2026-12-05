@@ -122,7 +122,9 @@ def receive(store, owner, bot_id, update, memory=False):
         elif not cid:
             reply = "Выберите разговор через /chats или создайте тему через /new."
         elif cmd == "/where":
-            reply = cid
+            from ...sandbox import SnapshotManager, snapshot_label, snapshot_root
+            binding = store._get_conversation(conn, owner, cid)
+            reply = cid + "\n" + snapshot_label(SnapshotManager(snapshot_root()), binding["snapshot_id"])
         elif cmd == "/history":
             reply = (transcript(conn, owner, cid, int(arg) if arg else None)
                      if not arg or (arg.isascii() and arg.isdigit() and len(arg)<=18) else "Используйте /history или /history N.")

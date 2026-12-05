@@ -2,6 +2,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
+import re
 
 from rich.highlighter import Highlighter
 from rich.text import Text
@@ -15,6 +16,33 @@ from ..skills import SkillRegistry
 class Suggestion:
     value: str
     description: str
+    action: bool = False
+
+
+FILE_TOKEN = re.compile(r'(?<!\S)@(?:"([^"]*)("|$)|([^\s"]*))')
+
+
+def file_tokens(text, paths):
+    # A space may belong to the selected filename. Prefer the longest catalog
+    # match; keep the quoted form readable in existing drafts and queued tasks.
+    if "@" not in text:
+        return FILE_TOKEN
+    known = sorted((path for path in paths if path in text), key=len, reverse=True)
+    if not known:
+        return FILE_TOKEN
+    alternatives = "|".join(map(re.escape, known))
+    return re.compile(r'(?<!\S)@(?:"([^"]*)("|$)|(' + alternatives + r')(?=\s|$)|([^\s"]*))')
+
+
+class FileSource:
+    trigger = "@"
+
+    def __init__(self):
+        self.files = []
+
+    def search(self, query):
+        matches = [item for item in self.files if query.casefold() in item.value.casefold()]
+        return matches[:30] + [Suggestion("Прикрепить с компьютера…", "", action=True)]
 
 
 class CompletionSource(Protocol):
@@ -74,6 +102,15 @@ class ChatInput(Input):
         token = prefix.split()[-1] if prefix and not prefix[-1].isspace() else ""
         source = self.sources.get(token[:1])
         start = pos - len(token)
+        self.file_span = None
+        files = self.sources.get("@")
+        pattern = file_tokens(self.value, (item.value for item in files.files)) if isinstance(files, FileSource) else FILE_TOKEN
+        for match in pattern.finditer(self.value):
+            if match.start() < pos <= match.end() and "@" in self.sources:
+                self.file_span = match.span()
+                token = "@" + self.value[match.start()+1:pos].strip('"')
+                source = self.sources["@"]
+                break
         if token.startswith("/") and start:
             source = None
         found = list(source.search(token[1:])) if source and self.has_focus else []
@@ -96,6 +133,13 @@ class ChatInput(Input):
 
     def accept(self, index):
         pos = self.cursor_position
+        if self.file_span:
+            item = self.matches[index]
+            if item.action:
+                self.app.action_attach_file()
+            else:
+                self.replace_file(item.value, self.file_span)
+            return
         token = self.value[:pos].split()[-1]
         end = pos
         while end < len(self.value) and not self.value[end].isspace():
@@ -104,6 +148,11 @@ class ChatInput(Input):
         if end == len(self.value):
             replacement += " "
         self.replace(replacement, pos - len(token), end)
+        self.menu.display = False
+
+    def replace_file(self, path, span):
+        start, end = span
+        self.replace("@" + path + (" " if end == len(self.value) else ""), start, end)
         self.menu.display = False
 
     def on_key(self, event: events.Key):

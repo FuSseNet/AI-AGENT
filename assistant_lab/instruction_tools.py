@@ -16,6 +16,10 @@ class InstructionTools:
 
     def execute(self, name: str, arguments: dict) -> dict:
         instructions = ""
+        if name == "read_file" and str(arguments.get("path", "")).startswith("/work/"):
+            arguments = {**arguments, "path": arguments["path"][6:]}
+        if name == "read_file" and str(arguments.get("path", "")).startswith("/inputs/"):
+            return self.tools.execute(name, arguments)
         if name in {"read_file", "write_file", "patch_file", "list_directory"}:
             try:
                 instructions = self.resolver.render(arguments.get("path", "."),

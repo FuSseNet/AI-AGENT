@@ -106,6 +106,12 @@ _DDL = (
            id uuid PRIMARY KEY, owner_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
            next_sequence bigint NOT NULL DEFAULT 0, UNIQUE(id, owner_id))""",
     "ALTER TABLE assistant_lab.conversations ADD COLUMN IF NOT EXISTS title text",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.attachments (
+        id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL, name text NOT NULL,
+        digest text NOT NULL, body bytea NOT NULL, UNIQUE(conversation_id,name,digest),
+        FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id) ON DELETE CASCADE)""",
+    """ALTER TABLE assistant_lab.conversations ADD COLUMN IF NOT EXISTS snapshot_id text,
+           ADD COLUMN IF NOT EXISTS snapshot_revision bigint NOT NULL DEFAULT 0""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.tasks (
            id uuid PRIMARY KEY, owner_id text NOT NULL, conversation_id uuid NOT NULL,
            goal text NOT NULL, status text NOT NULL CHECK(status IN
@@ -185,7 +191,7 @@ class PostgresStore:
                 SELECT c.id::text, c.title AS custom_title, coalesce(c.title,
                        nullif(split_part(replace(coalesce(first_message.content,first_task.goal),chr(13),chr(10)),chr(10),1),''),
                        c.id::text) AS title,
-                       latest.status, latest.error_code, CASE WHEN latest.status='queued' THEN left(latest.goal,120) END AS pending
+                       c.snapshot_id, c.snapshot_revision, latest.status, latest.error_code, CASE WHEN latest.status='queued' THEN left(latest.goal,120) END AS pending
                 FROM assistant_lab.conversations c
                 LEFT JOIN LATERAL (SELECT content FROM assistant_lab.messages WHERE conversation_id=c.id
                     AND role='user' ORDER BY sequence LIMIT 1) first_message ON true
@@ -314,8 +320,26 @@ class PostgresStore:
         with self.connection() as conn:
             return self.enqueue(conn, owner_id, conversation_id, goal, encoded)
 
+    def bind_snapshot(self, owner, cid, sid):
+        with self.connection() as conn:
+            row = self._get_conversation(conn, owner, cid, lock=True)
+            if row["snapshot_id"] != sid:
+                conn.execute("""UPDATE assistant_lab.conversations SET snapshot_id=%s,
+                    snapshot_revision=snapshot_revision+1 WHERE owner_id=%s AND id=%s""", (sid, owner, cid))
+
     def enqueue(self, conn, owner_id, conversation_id, goal, encoded):
-        self._get_conversation(conn, owner_id, conversation_id, lock=True)
+        row = self._get_conversation(conn, owner_id, conversation_id, lock=True)
+        metadata = json.loads(encoded)
+        if "attachment_ids" in metadata or "snapshot_revision" in metadata and metadata.get("kind", "chat") == "chat":
+            from .attachments import selected_rows
+            if (not row["snapshot_id"] or metadata.get("kind", "chat") != "chat"
+                    or metadata.get("snapshot_revision") != row["snapshot_revision"]):
+                raise StorageError("Рабочая область изменилась. Проверьте снимок и отправьте поручение снова.")
+            if "attachment_ids" in metadata:
+                selected_rows(conn, owner_id, conversation_id, metadata["attachment_ids"])
+        if row["snapshot_id"] and metadata.get("kind", "chat") == "chat":
+            metadata.update(kind="sandbox", snapshot_id=row["snapshot_id"], snapshot_revision=row["snapshot_revision"])
+            encoded = _json(metadata, 32768)
         row = conn.execute("INSERT INTO assistant_lab.tasks(id,owner_id,conversation_id,goal,status,metadata) "
                            "VALUES(%s::uuid,%s,%s::uuid,%s,'queued',%s::jsonb) RETURNING *",
                            (str(uuid4()), owner_id, conversation_id, checked_text(goal, "Поручение", 32768), encoded)).fetchone()

@@ -143,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
                 source = validate_project_roots(args.project)[0]
                 metadata = {"kind": "review", "project": str(source)}
             elif args.snapshot:
-                from .sandbox import SnapshotManager
-                SnapshotManager(args.root.absolute() / "runs" / "sandboxes").load(args.snapshot)
+                from .sandbox import SnapshotManager, snapshot_root
+                SnapshotManager(snapshot_root(args.root.absolute())).load(args.snapshot)
                 metadata = {"kind": "sandbox", "snapshot_id": args.snapshot}
             elif args.remember or args.recall:
                 metadata = {"kind": "memory_add" if args.remember else "memory_find"}
