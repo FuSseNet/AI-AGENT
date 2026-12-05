@@ -1,0 +1,129 @@
+"""Deliver committed events independently of model execution."""
+import asyncio
+import logging
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+
+
+def chunks(text, size=3500):
+    # UTF-16 units are a conservative bound for Telegram, including emoji.
+    part, units = [], 0
+    for char in text:
+        width = 2 if ord(char) > 65535 else 1
+        if units + width > size:
+            yield "".join(part)
+            part, units = [], 0
+        part.append(char)
+        units += width
+    if part:
+        yield "".join(part)
+
+
+async def deliver(conn, bot, owner, chat, event):
+    cid = event.get("conversation")
+    thread = event.get("thread")
+    if cid:
+        topic = conn.execute("SELECT * FROM assistant_lab.tg_topics WHERE owner_id=%s AND conversation_id=%s FOR UPDATE",
+                             (owner, cid)).fetchone()
+        thread = topic["thread_id"]
+        if thread is None:
+            created = await bot.create_forum_topic(chat, topic["title"])
+            thread = created.message_thread_id
+            conn.execute("UPDATE assistant_lab.tg_topics SET thread_id=%s WHERE conversation_id=%s", (thread, cid))
+    text = event.get("text", "")
+    markup = None
+    if event.get("menu"):
+        username = (await bot.me()).username
+        buttons = []
+        for conversation in event["menu"]:
+            link = conn.execute("SELECT title,thread_id FROM assistant_lab.tg_topics WHERE conversation_id=%s AND owner_id=%s",
+                                (conversation, owner)).fetchone()
+            if link and link["thread_id"]:
+                label, target = link["title"], str(link["thread_id"])
+            else:
+                label, target = "Подключить разговор "+conversation[:8], "?start=open_"+conversation
+            url = f"https://t.me/{username}" + (target if target.startswith("?") else "/"+target)
+            buttons.append([InlineKeyboardButton(text=label, url=url)])
+        markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+    card = None
+    task_id = event.get("task")
+    if task_id:
+        task = conn.execute("SELECT * FROM assistant_lab.tasks WHERE id=%s AND owner_id=%s", (task_id, owner)).fetchone()
+        number = task["metadata"].get("turn_number", "–")
+        incoming = task["metadata"].get("source") == "telegram"
+        pending = event["status"] == "queued"
+        prefix = f"№{number} · "
+        body = "В очереди"
+        if not pending:
+            answer = conn.execute("""SELECT content FROM assistant_lab.messages WHERE conversation_id=%s
+                AND task_id=%s AND role='assistant' ORDER BY sequence DESC LIMIT 1""", (cid, task_id)).fetchone()
+            body = answer["content"] if answer else task["error_code"] or event["status"]
+        if incoming:
+            text = prefix + body
+        else:
+            text = f"{prefix}из CLI\nВы: {task['goal']}\n\nАссистент: {body}"
+        if pending:
+            # Keep the editable placeholder to one message; full text follows at completion.
+            text = next(chunks(text, 3400))
+        card = conn.execute("SELECT message_id FROM assistant_lab.tg_cards WHERE task_id=%s", (task_id,)).fetchone()
+    for index, part in enumerate(chunks(text)):
+        if card and index == 0:
+            try:
+                await bot.edit_message_text(text=part, chat_id=chat, message_id=card["message_id"])
+            except TelegramBadRequest as error:
+                if "message is not modified" in error.message.lower():
+                    continue
+                if "message to edit not found" not in error.message.lower():
+                    raise
+            else:
+                continue
+        sent = await bot.send_message(chat, part, message_thread_id=thread, disable_notification=True, reply_markup=markup)
+        if task_id and index == 0:
+            conn.execute("""INSERT INTO assistant_lab.tg_cards VALUES(%s,%s)
+                ON CONFLICT(task_id) DO UPDATE SET message_id=excluded.message_id""", (task_id, sent.message_id))
+
+
+async def deliver_one(store, bot, owner):
+    with store.connection() as conn:
+        if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,921)) AS ok",
+                            (owner,)).fetchone()["ok"]:
+            return False
+        row = conn.execute("""SELECT d.*,o.user_id FROM assistant_lab.tg_delivery d
+            JOIN assistant_lab.tg_owner o USING(owner_id) WHERE owner_id=%s AND state='pending'
+            ORDER BY id LIMIT 1 FOR UPDATE OF d""", (owner,)).fetchone()
+        if not row or not conn.execute("SELECT %s<=now() AS ready",(row["available_at"],)).fetchone()["ready"]:
+            return False
+        try:
+            await deliver(conn, bot, owner, row["user_id"], row["payload"])
+        except TelegramRetryAfter as error:
+            delay = error.retry_after
+        except (TelegramBadRequest, TelegramForbiddenError) as error:
+            payload = row["payload"]
+            missing = "thread not found" in error.message.lower() or "topic_deleted" in error.message.lower()
+            if missing and payload.get("recover"):
+                conn.execute("UPDATE assistant_lab.tg_topics SET thread_id=NULL WHERE conversation_id=%s AND owner_id=%s",
+                             (payload["conversation"], owner))
+                delay = 1
+            else:
+                conn.execute("UPDATE assistant_lab.tg_delivery SET state='failed' WHERE id=%s", (row["id"],))
+                logging.warning("Telegram: доставка %s отклонена", row["id"])
+                return True
+        except TelegramAPIError:
+            delay = 10
+        else:
+            conn.execute("UPDATE assistant_lab.tg_delivery SET state='sent' WHERE id=%s", (row["id"],))
+            return True
+        conn.execute("UPDATE assistant_lab.tg_delivery SET available_at=now()+make_interval(secs=>%s) WHERE id=%s",
+                     (delay, row["id"]))
+        return False
+
+
+async def pump(store, bot, owner):
+    while True:
+        try:
+            worked = await deliver_one(store, bot, owner)
+        except Exception:
+            logging.warning("Telegram: доставка временно недоступна")
+            worked = False
+        await asyncio.sleep(0 if worked else 1)
