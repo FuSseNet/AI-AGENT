@@ -5,7 +5,7 @@ from datetime import datetime
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, MaskedInput
+from textual.widgets import Button, Input, Label, MaskedInput, Select
 
 from ..reminders import schedule
 from ..storage import StorageError
@@ -80,6 +80,8 @@ class ReminderPanel(ModalScreen):
             yield Label("Дата и время по Томску")
             yield ReminderDateInput()
             yield Input(placeholder="Текст напоминания", id="body")
+            yield Select([("Без повтора", "once"), ("Каждый час", "hourly"), ("Каждый день", "daily"),
+                          ("Каждую неделю", "weekly")], value="once", allow_blank=False, id="repeat")
             yield Label("", id="feedback", markup=False)
             yield Button("Сохранить", variant="primary", disabled=True)
 
@@ -102,7 +104,8 @@ class ReminderPanel(ModalScreen):
         event.button.disabled = True
         try:
             result = await asyncio.to_thread(schedule, self.store, self.owner, self.conversation,
-                                             when.isoformat(timespec="minutes"), self.query_one("#body", Input).value)
+                                             when.isoformat(timespec="minutes"), self.query_one("#body", Input).value,
+                                             self.query_one("#repeat", Select).value)
         except StorageError as error:
             self.query_one("#feedback", Label).update(str(error))
             event.button.disabled = False

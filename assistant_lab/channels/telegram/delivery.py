@@ -87,7 +87,10 @@ async def deliver(conn, bot, owner, chat, event):
 
 
 def enqueue_due(conn, owner):
-    rows = conn.execute("""SELECT r.id,r.conversation_id,r.body,c.title FROM assistant_lab.reminders r
+    from ...reminders import PERIODS
+    from datetime import timezone
+    rows = conn.execute("""SELECT r.id,r.conversation_id,r.body,c.title,r.recurrence,r.due_at,now() AS tick
+        FROM assistant_lab.reminders r
         JOIN assistant_lab.conversations c ON c.id=r.conversation_id
         JOIN assistant_lab.tg_owner o ON o.owner_id=r.owner_id AND o.user_id IS NOT NULL
         WHERE r.owner_id=%s AND r.queued_at IS NULL AND r.due_at<=now()
@@ -101,7 +104,14 @@ def enqueue_due(conn, owner):
             VALUES(%s,jsonb_build_object('kind','reminder','conversation',%s::uuid,
             'reminder',%s::uuid,'text',%s::text,'recover',true))""",
                      (owner, cid, row["id"], "Напоминание: " + row["body"]))
-        conn.execute("UPDATE assistant_lab.reminders SET queued_at=now() WHERE id=%s", (row["id"],))
+        if row["recurrence"] == "once":
+            conn.execute("UPDATE assistant_lab.reminders SET queued_at=now() WHERE id=%s", (row["id"],))
+        else:
+            period = PERIODS[row["recurrence"]]
+            due = row["due_at"].astimezone(timezone.utc)
+            elapsed = row["tick"].astimezone(timezone.utc) - due
+            next_due = due + (elapsed // period + 1) * period
+            conn.execute("UPDATE assistant_lab.reminders SET due_at=%s WHERE id=%s", (next_due, row["id"]))
 
 
 async def deliver_one(store, bot, owner):

@@ -112,6 +112,8 @@ _DDL = (
            queued_at timestamptz,
            FOREIGN KEY(conversation_id,owner_id) REFERENCES assistant_lab.conversations(id,owner_id)
            ON DELETE CASCADE)""",
+    """ALTER TABLE assistant_lab.reminders ADD COLUMN IF NOT EXISTS recurrence text NOT NULL
+           DEFAULT 'once' CHECK (recurrence IN ('once','hourly','daily','weekly'))""",
     """CREATE INDEX IF NOT EXISTS reminders_due ON assistant_lab.reminders(owner_id,due_at)
            WHERE queued_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.tasks (

@@ -33,7 +33,53 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")
 class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(importlib.util.find_spec("textual"), "Requires TUI extra")
+    async def test_cancel_series_from_chat_reminder_list(self):
+        from datetime import datetime, timedelta, timezone
+        from textual.app import App
+        from textual.widgets import Button, OptionList
+        from assistant_lab.reminders import active_reminders, cancel_reminder, schedule
+        from assistant_lab.tui.reminder_list import ReminderList
+        from assistant_lab.channels.telegram.delivery import enqueue_due
+
+        store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        store.initialize_schema()
+        owner, bot_id = str(uuid4()), uuid4().int % 2**50
+        self.addCleanup(self.clean, store, owner, bot_id)
+        cid = store.create_conversation(owner).id
+        other = store.create_conversation(owner).id
+        when = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        series = schedule(store, owner, cid, when, "Проверить расписание", "daily")["reminder_id"]
+        single = schedule(store, owner, other, when, "Разовое")["reminder_id"]
+        with store.connection() as conn:
+            conn.execute(Path("assistant_lab/channels/telegram/schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO assistant_lab.tg_owner(owner_id,bot_id,user_id) VALUES (%s,%s,1)", (owner,bot_id))
+            conn.execute("UPDATE assistant_lab.reminders SET due_at=now() WHERE owner_id=%s", (owner,))
+            enqueue_due(conn, owner)
+        self.assertFalse(cancel_reminder(store, owner, other, series))
+        app = App()
+        async with app.run_test() as pilot:
+            panel = ReminderList(store, owner, cid)
+            app.push_screen(panel)
+            await pilot.pause()
+            self.assertEqual(panel.query_one(OptionList).option_count, 1)
+            self.assertEqual(str(panel.query_one(Button).label), "Отменить всю серию")
+            await pilot.press("enter", "enter")
+            await pilot.pause()
+            self.assertEqual(panel.query_one(OptionList).option_count, 0)
+        self.assertEqual(len(active_reminders(store, owner, other)), 1)
+        self.assertTrue(cancel_reminder(store, owner, other, single))
+        self.assertFalse(cancel_reminder(store, owner, other, single))
+        with store.connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM assistant_lab.tg_delivery WHERE owner_id=%s", (owner,)).fetchone())
+
     async def test_overdue_reminder_after_restart(self):
+        await self.check_overdue("once")
+
+    async def test_daily_reminder_after_missed_days(self):
+        await self.check_overdue("daily")
+
+    async def check_overdue(self, repeat):
         from datetime import datetime, timedelta, timezone
         from assistant_lab.reminders import ReminderTools
         from assistant_lab.channels.telegram.delivery import deliver_one
@@ -45,7 +91,8 @@ class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
             conn.execute((Path(__file__).resolve().parents[1] / "assistant_lab/channels/telegram/schema.sql").read_text())
         self.addCleanup(self.clean, store, owner, bot_id)
         cid = store.create_conversation(owner).id
-        args = {"when": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "text": "Взять документы"}
+        args = {"when": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "text": "Взять документы",
+                "repeat": repeat}
         self.assertFalse(ReminderTools(store, "another", cid).execute("create_reminder", args)["ok"])
         saved = ReminderTools(store, owner, cid).execute("create_reminder", args)
         self.assertTrue(saved["ok"])
@@ -53,7 +100,8 @@ class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
         bot = AsyncMock()
         bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=42)
         with store.connection() as conn:
-            conn.execute("UPDATE assistant_lab.reminders SET due_at=now() WHERE id=%s", (saved["reminder_id"],))
+            missed = datetime.now(timezone.utc) - timedelta(days=3, hours=2)
+            conn.execute("UPDATE assistant_lab.reminders SET due_at=%s WHERE id=%s", (missed, saved["reminder_id"]))
         self.assertFalse(await deliver_one(store, bot, owner))
         receive(store, owner, bot_id, {"update_id": 1, "message": {
             "chat": {"type": "private", "id": 12}, "from": {"id": 12}, "text": "/start "+code}})
@@ -65,6 +113,17 @@ class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sends[0].kwargs["message_thread_id"], 42)
         self.assertFalse(sends[0].kwargs["disable_notification"])
         self.assertFalse(await deliver_one(PostgresStore(url), bot, owner))
+        if repeat == "daily":
+            with store.connection() as conn:
+                row = conn.execute("SELECT due_at,queued_at FROM assistant_lab.reminders WHERE id=%s",
+                                   (saved["reminder_id"],)).fetchone()
+                self.assertEqual(row["due_at"], missed + timedelta(days=4))
+                self.assertIsNone(row["queued_at"])
+                conn.execute("UPDATE assistant_lab.reminders SET due_at=now() WHERE id=%s", (saved["reminder_id"],))
+            bot.send_message.reset_mock()
+            self.assertTrue(await deliver_one(PostgresStore(url), bot, owner))
+            self.assertFalse(await deliver_one(store, bot, owner))
+            bot.send_message.assert_awaited_once()
 
     async def test_shared_queue_delivery_and_replay(self):
         from assistant_lab.channels.telegram.delivery import deliver_one
