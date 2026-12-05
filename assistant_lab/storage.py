@@ -53,6 +53,7 @@ _USAGE_FIELDS = frozenset({"model", "request_id", "status", "duration_ms",
                            "input_tokens", "output_tokens", "total_tokens", "purpose",
                            "reserved_tokens", "usage_known"})
 _MAX_TEXT = 65_536
+_IDLE_LOCK_NAMESPACE = 724816204
 
 
 def checked_text(value: object, name: str, max_bytes: int = _MAX_TEXT) -> str:
@@ -326,10 +327,36 @@ class PostgresStore:
 
     def enqueue(self, conn, owner_id, conversation_id, goal, encoded):
         self._get_conversation(conn, owner_id, conversation_id, lock=True)
+        # Coordinate publication with submissions, including Telegram's update transaction.
+        conn.execute("SELECT pg_advisory_xact_lock_shared(%s, hashtext(%s))",
+                     (_IDLE_LOCK_NAMESPACE, owner_id))
         row = conn.execute("INSERT INTO assistant_lab.tasks(id,owner_id,conversation_id,goal,status,metadata) "
                            "VALUES(%s::uuid,%s,%s::uuid,%s,'queued',%s::jsonb) RETURNING *",
                            (str(uuid4()), owner_id, conversation_id, checked_text(goal, "Поручение", 32768), encoded)).fetchone()
         return _task(row)
+
+    @staticmethod
+    def _has_active_tasks(conn, owner_id: str) -> bool:
+        row = conn.execute("SELECT EXISTS(SELECT 1 FROM assistant_lab.tasks "
+                           "WHERE owner_id=%s AND status IN ('queued','running')) AS active",
+                           (owner_id,)).fetchone()
+        return row["active"]
+
+    def has_active_tasks(self, owner_id: str) -> bool:
+        owner_id = _owner(owner_id)
+        with self.connection() as conn:
+            return self._has_active_tasks(conn, owner_id)
+
+    @contextmanager
+    def idle_publication(self, owner_id: str) -> Iterator[bool]:
+        """Hold the enqueue gate across the final check and atomic rename."""
+        owner_id = _owner(owner_id)
+        with self.connection() as conn:
+            # Read a fresh snapshot after acquiring the gate.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            lock = conn.execute("SELECT pg_try_advisory_xact_lock(%s, hashtext(%s)) AS acquired",
+                                (_IDLE_LOCK_NAMESPACE, owner_id)).fetchone()
+            yield lock["acquired"] and not self._has_active_tasks(conn, owner_id)
 
     def get_task(self, owner_id: str, task_id: str) -> Task:
         owner_id, task_id = _owner(owner_id), checked_id(task_id)

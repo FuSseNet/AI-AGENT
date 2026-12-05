@@ -20,7 +20,9 @@ from .idle import IdleDemoModel, run_idle
 from .owner import prepare_context, run_assignment
 from .planner import ModelPlanner, PlanningError
 from .providers import DemoModel, ModelError
+from .runtime import RuntimeConfig
 from .skills import SkillError, SkillRegistry
+from .storage import StorageError
 from .task_queue import DEMO_TASK, STATES, TaskQueue
 from .task_tools import TaskTools
 from .telemetry import configure_tracing, span
@@ -48,6 +50,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--demo-idle", action="store_true", help="Автономный цикл на учебном каталоге без модели")
     result.add_argument("--idle-interval", metavar="СЕКУНДЫ",
                         help="Повторять автономные циклы с паузой до выполнения плана")
+    result.add_argument("--owner", help="Профиль PostgreSQL для --idle (по умолчанию local-owner)")
     modes.add_argument("--demo-search", metavar="ТЕКСТ",
                        help="Сценарное демо: найти фразу через MCP, прочитать строку и сохранить отчёт")
     modes.add_argument("--check", action="store_true", help="Проверить API и показать доступные модели")
@@ -177,6 +180,8 @@ def _main(argv, trace_stack, trace_state) -> int:
         arg_parser.error("Текст нового поручения указывается в --add-task.")
     if args.idle_interval is not None and not idle_mode:
         arg_parser.error("--idle-interval применяется с --idle или --demo-idle.")
+    if args.owner is not None and not args.idle:
+        arg_parser.error("--owner применяется с --idle.")
     if idle_mode and (args.task is not None or args.project is not None):
         arg_parser.error("Автономный режим использует каталоги, сохранённые при добавлении поручений.")
     if args.task and (args.demo or search_demo or args.check or args.list_skills):
@@ -283,8 +288,21 @@ def _main(argv, trace_stack, trace_state) -> int:
         if idle_mode:
             interval = (positive_int(args.idle_interval, "idle_interval", 86400)
                         if args.idle_interval is not None else None)
+            runtime = None
+            if args.idle and config.get("ASSISTANT_DATABASE_URL"):
+                runtime = RuntimeConfig(ROOT, config | {
+                    "ASSISTANT_GATEWAY_URL": base_url,
+                    "ASSISTANT_MODEL": model_name,
+                    "ASSISTANT_API_KEY": secret,
+                    "ASSISTANT_TIMEOUT": str(timeout),
+                    "ASSISTANT_MAX_STEPS": str(max_steps),
+                    "ASSISTANT_MAX_TOOL_CALLS": str(max_calls),
+                    "ASSISTANT_READ_BUDGET": str(read_budget),
+                })
+            owner_id = args.owner if args.owner is not None else "local-owner"
             return run_idle(ROOT, model_factory, demo=args.demo_idle, max_steps=max_steps, max_calls=max_calls,
-                            read_budget=read_budget, secret=secret, interval=interval, context_tokens=context_tokens)
+                            read_budget=read_budget, secret=secret, interval=interval, context_tokens=context_tokens,
+                            runtime=runtime, owner_id=owner_id)
 
         model = model_factory()
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
@@ -305,7 +323,7 @@ def _main(argv, trace_stack, trace_state) -> int:
                                  task_tools=TaskTools(queue, projects[0]), run_id=run_id,
                                  context_tokens=context_tokens)
         return 0 if success else 1
-    except (ConfigError, ModelError, SkillError, WorkflowError, PlanningError) as exc:
+    except (ConfigError, ModelError, SkillError, StorageError, WorkflowError, PlanningError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

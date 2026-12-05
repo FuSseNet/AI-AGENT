@@ -1,17 +1,20 @@
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from assistant_lab.__main__ import main
 from assistant_lab.activity import activity
 from assistant_lab.idle import IdleDemoModel, ViewTools
 from assistant_lab.providers import DemoModel
+from assistant_lab.service import AssistantService
+from assistant_lab.storage import PostgresStore, StorageUnavailable
 from study_planner import ALL_TASKS, SORT_FIELDS, STATUSES, apply_view, load_view
 from study_planner.__main__ import main as planner
 from study_planner.roadmap import BACKLOG, check_view
@@ -162,6 +165,70 @@ class IdleTests(unittest.TestCase):
             events = (json.loads(line) for line in log.splitlines())
             requests = [event for event in events if event["event"] == "gateway_request"]
             self.assertEqual([event["task_id"] for event in requests], [run_id] * 3)
+
+    def test_postgres_task_arriving_on_final_model_call_defers_then_resumes(self):
+        env = self.root / ".env"
+        env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n"
+                       "ASSISTANT_API_KEY=fixture-key\nASSISTANT_DATABASE_URL=postgresql://unused\n",
+                       encoding="utf-8")
+        catalog = self.root / "study_planner" / "views"
+        store = Mock(spec=PostgresStore)
+        service = Mock(spec=AssistantService)
+        service.store = store
+        executor = Mock()
+        options = ["--idle", "--owner", "my-profile", "--env-file", str(env)]
+        submitted = False
+        queued = False
+        scripted = IdleDemoModel()
+
+        def respond(model, messages, definitions):
+            nonlocal submitted, queued
+            if messages[-1].get("tool_call_id") == "propose" and not submitted:
+                submitted = queued = True
+            return scripted.complete(messages, definitions)
+
+        def tick(task_executor, *, owner_id):
+            nonlocal queued
+            self.assertIs(task_executor, executor)
+            self.assertEqual(owner_id, "my-profile")
+            if queued:
+                self.assertEqual(list(catalog.iterdir()), [])
+                queued = False
+                return SimpleNamespace(id="task", status="completed")
+            return None
+
+        service.tick.side_effect = tick
+        store.has_active_tasks.side_effect = lambda owner: queued
+        store.idle_publication.side_effect = lambda owner: nullcontext(not queued)
+        with patch("assistant_lab.idle.build_service", return_value=(service, executor)), \
+                patch("assistant_lab.__main__.GatewayClient.complete", new=respond):
+            self.assertEqual(main(options), 0, self.errors.getvalue())
+            self.assertEqual(service.tick.call_count, 2)
+            service.tick.assert_called_with(executor, owner_id="my-profile")
+            store.idle_publication.assert_called_once_with("my-profile")
+            self.assertEqual(list(catalog.iterdir()), [])
+            self.assertEqual(main(options), 0, self.errors.getvalue())
+
+        self.assertTrue((catalog / "upcoming" / "report.md").is_file())
+        events = [json.loads(line)["event"] for log in (self.root / "runs").glob("*.jsonl")
+                  for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(events.count("idle_deferred"), 1)
+        self.assertEqual(events.count("idle_published"), 1)
+
+    def test_postgres_unavailable_stops_idle_while_demo_stays_offline(self):
+        env = self.root / ".env"
+        env.write_text("ASSISTANT_GATEWAY_URL=http://localhost:8000/v1\nASSISTANT_MODEL=test\n"
+                       "ASSISTANT_API_KEY=fixture-key\nASSISTANT_DATABASE_URL=postgresql://unused\n",
+                       encoding="utf-8")
+        service = Mock(spec=AssistantService)
+        service.store = Mock(spec=PostgresStore)
+        service.tick.side_effect = StorageUnavailable("PostgreSQL unavailable")
+        with patch("assistant_lab.idle.build_service", return_value=(service, Mock())) as build:
+            self.assertEqual(main(["--idle", "--env-file", str(env)]), 2)
+            self.assertFalse((self.root / "study_planner" / "views").exists())
+            self.assertEqual(main(["--demo-idle", "--env-file", str(env)]), 0, self.errors.getvalue())
+            build.assert_called_once()
+        self.assertTrue((self.catalog / "upcoming" / "view.json").is_file())
 
     def test_api_path_can_choose_a_nonfirst_task(self):
         env = self.root / ".env"

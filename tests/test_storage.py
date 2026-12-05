@@ -158,6 +158,32 @@ class PostgresIntegrationTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             self.store.finish_task(self.owner, task.id, "completed")
 
+    def test_idle_publication_yields_to_submissions_and_running_tasks(self):
+        conversation = self.store.create_conversation(self.owner)
+        with self.store.idle_publication(self.owner) as allowed:
+            self.assertTrue(allowed)
+
+        with self.store.connection() as conn:
+            # Telegram enqueues within its own update transaction.
+            task = self.store.enqueue(conn, self.owner, conversation.id, "Incoming", "{}")
+            self.assertFalse(self.store.has_active_tasks(self.owner))
+            with self.store.idle_publication(self.owner) as allowed:
+                self.assertFalse(allowed)
+
+        self.assertTrue(self.store.has_active_tasks(self.owner))
+        with self.store.idle_publication(self.owner) as allowed:
+            self.assertFalse(allowed)
+        with self.store.idle_publication("another-" + self.owner) as allowed:
+            self.assertTrue(allowed)
+
+        running = self.store.claim_task(self.owner)
+        self.assertEqual(running.id, task.id)
+        with self.store.idle_publication(self.owner) as allowed:
+            self.assertFalse(allowed)
+        self.store.finish_task(self.owner, running.id, "completed", expected_run_id=running.run_id)
+        with self.store.idle_publication(self.owner) as allowed:
+            self.assertTrue(allowed)
+
     def test_skip_locked_can_choose_another_conversation(self):
         first = self.store.create_conversation(self.owner)
         second = self.store.create_conversation(self.owner)

@@ -1,5 +1,6 @@
 """Автономная разработка представлений Study Planner."""
 
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from itertools import product
 import json
@@ -17,6 +18,7 @@ from .config import ConfigError
 from .events import EventLog
 from .owner import prepare_context, run_assignment
 from .providers import DemoModel
+from .runtime import build_service
 from .skills import SkillError
 from .task_queue import TaskQueue
 
@@ -102,7 +104,8 @@ def _pending_work(catalog: Path) -> list[str]:
     return pending
 
 
-def _publish(catalog, name, rule, run_id, result, demo):
+@contextmanager
+def _stage_view(catalog, name, rule, run_id, result, demo):
     # Stage both files on the same filesystem. Readers see the whole change
     # only after the directory rename. Interrupted staging isn't a finished task.
     ensure_directory(catalog)
@@ -120,18 +123,33 @@ def _publish(catalog, name, rule, run_id, result, demo):
                   f"Ожидаемый порядок на контрольной выборке: {', '.join(BACKLOG[name][1])}.\n\n"
                   f"Обращений к модели: {result.steps}. Вызовов инструментов: {result.tool_calls}.\n")
         (view / "report.md").write_text(report, encoding="utf-8")
-        if (catalog / name).exists() or (catalog / name).is_symlink():
-            raise ConfigError(f"Путь представления {name} уже занят.")
-        view.rename(catalog / name)
+        yield view
 
 
-def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budget, secret, context_tokens):
+def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budget, secret, context_tokens,
+           service, executor, owner_id):
+    store = service.store if service is not None else None
+
+    def postgres_busy():
+        return store is not None and store.has_active_tasks(owner_id)
+
     def busy():
         try:
             with activity(runs, exclusive=True):
-                return queue.has_pending(demo)
+                if queue.has_pending(demo):
+                    return True
         except ActivityBusy:
             return True
+        return postgres_busy()
+
+    if service is not None:
+        task = service.tick(executor, owner_id=owner_id)
+        if task is not None:
+            print(f"Поручение PostgreSQL {task.id}: {task.status}.")
+            return "owner_failed" if task.status == "failed" else "owner_done"
+        if postgres_busy():
+            print("Фоновая работа отложена: есть активное поручение PostgreSQL.")
+            return "busy"
 
     with activity(runs, exclusive=True):
         task = queue.claim_next(demo)
@@ -155,6 +173,8 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
         with activity(runs, exclusive=True):
             if queue.has_pending(demo):
                 return "queued"
+        if postgres_busy():
+            return "queued"
         print("План Study Planner выполнен.")
         return "finished"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -169,7 +189,8 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
                          context_manager=prepare_context(model, run_id, log, context_tokens))
     result = runner.run("Реализуй одно новое представление списка заданий.")
     if result.status == "yielded":
-        if queue.has_pending(demo):
+        if queue.has_pending(demo) or postgres_busy():
+            log.emit("idle_deferred", status="queued")
             return "queued"
         raise ActivityBusy
     if result.status != "completed" or not tools.proposal:
@@ -178,11 +199,22 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
         return "failed"
     name, rule = tools.proposal
     try:
-        with activity(runs, exclusive=True):
-            if queue.has_pending(demo):
-                log.emit("idle_deferred", status="queued")
-                return "queued"
-            _publish(catalog, name, rule, run_id, result, demo)
+        with _stage_view(catalog, name, rule, run_id, result, demo) as view:
+            with activity(runs, exclusive=True):
+                if queue.has_pending(demo):
+                    log.emit("idle_deferred", status="queued")
+                    return "queued"
+                target = catalog / name
+                if target.exists() or target.is_symlink():
+                    raise ConfigError(f"Путь представления {name} уже занят.")
+                publication = store.idle_publication(owner_id) if store is not None else nullcontext(True)
+                with publication as allowed:
+                    if allowed:
+                        view.rename(target)
+            if not allowed:
+                outcome = "queued" if postgres_busy() else "busy"
+                log.emit("idle_deferred", status=outcome)
+                return outcome
     except ActivityBusy:
         log.emit("idle_deferred", status="busy")
         raise
@@ -191,9 +223,11 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
     return "finished" if len(pending) == 1 else "published"
 
 
-def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, secret, context_tokens, interval=None):
+def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, secret, context_tokens,
+             interval=None, runtime=None, owner_id="local-owner"):
     runs = root / "runs"
     queue = TaskQueue(root)
+    service, executor = build_service(runtime) if runtime is not None else (None, None)
     catalog = root / "workspace" / "idle-demo" / "views" if demo else root / "study_planner" / "views"
     while True:
         try:
@@ -201,7 +235,7 @@ def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, se
                 # Each separate assignment or pet-project cycle gets a fresh task budget.
                 outcome = _cycle(queue, runs, catalog, model_factory(), demo=demo, max_steps=max_steps,
                                  max_calls=max_calls, read_budget=read_budget, secret=secret,
-                                 context_tokens=context_tokens)
+                                 context_tokens=context_tokens, service=service, executor=executor, owner_id=owner_id)
         except ActivityBusy:
             print("Автономная работа отложена: занят сеанс ассистента.")
             outcome = "busy"
