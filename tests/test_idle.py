@@ -1,4 +1,5 @@
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -8,16 +9,39 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from assistant_lab.__main__ import main
 from assistant_lab.activity import activity
 from assistant_lab.idle import IdleDemoModel, ViewTools
+from assistant_lab.idle_profile import load_idle_profile
+from assistant_lab.idle_state import IdleAttempt
 from assistant_lab.providers import DemoModel
 from assistant_lab.service import AssistantService
 from assistant_lab.storage import PostgresStore, StorageUnavailable
 from study_planner import ALL_TASKS, SORT_FIELDS, STATUSES, apply_view, load_view
 from study_planner.__main__ import main as planner
 from study_planner.roadmap import BACKLOG, check_view
+
+
+class MemoryAttempts:
+    def __init__(self):
+        self.rows = {}
+
+    def attempts(self):
+        return self.rows.copy()
+
+    def start(self, target, goal, acceptance, base, identity, run_id):
+        previous = self.rows.get(target)
+        task_id = previous.task_id if previous else str(uuid4())
+        number = previous.attempt + 1 if previous else 1
+        attempt = IdleAttempt(task_id, target, number, run_id, base, identity, "running", None, None, {})
+        self.rows[target] = attempt
+        return attempt
+
+    def save(self, attempt, **changes):
+        self.rows[attempt.target] = saved = replace(attempt, **changes)
+        return saved
 
 
 class IdleTests(unittest.TestCase):
@@ -176,6 +200,7 @@ class IdleTests(unittest.TestCase):
         service = Mock(spec=AssistantService)
         service.store = store
         executor = Mock()
+        state = MemoryAttempts()
         options = ["--idle", "--owner", "my-profile", "--env-file", str(env)]
         submitted = False
         queued = False
@@ -193,27 +218,82 @@ class IdleTests(unittest.TestCase):
             self.assertEqual(owner_id, "my-profile")
             if queued:
                 self.assertEqual(list(catalog.iterdir()), [])
+                self.assertEqual(state.rows["upcoming"].status, "paused")
+                self.assertEqual(state.rows["upcoming"].reason, "owner_priority")
                 queued = False
                 return SimpleNamespace(id="task", status="completed")
             return None
 
         service.tick.side_effect = tick
         store.has_active_tasks.side_effect = lambda owner: queued
-        store.idle_publication.side_effect = lambda owner: nullcontext(not queued)
+        store.idle_project.return_value = nullcontext(state)
+        store.idle_publication.side_effect = lambda owner, *, state: nullcontext(not queued)
         with patch("assistant_lab.idle.build_service", return_value=(service, executor)), \
                 patch("assistant_lab.__main__.GatewayClient.complete", new=respond):
             self.assertEqual(main(options), 0, self.errors.getvalue())
             self.assertEqual(service.tick.call_count, 2)
             service.tick.assert_called_with(executor, owner_id="my-profile")
-            store.idle_publication.assert_called_once_with("my-profile")
+            store.idle_publication.assert_not_called()
             self.assertEqual(list(catalog.iterdir()), [])
+            original = state.rows["upcoming"]
+        with patch("assistant_lab.idle.build_service", return_value=(service, executor)), \
+                patch("assistant_lab.__main__.GatewayClient.complete", side_effect=AssertionError):
             self.assertEqual(main(options), 0, self.errors.getvalue())
 
+        finished = state.rows["upcoming"]
+        self.assertEqual((finished.task_id, finished.run_id, finished.attempt),
+                         (original.task_id, original.run_id, 1))
+        self.assertEqual(finished.status, "completed")
+        store.idle_publication.assert_called_once_with("my-profile", state=state)
         self.assertTrue((catalog / "upcoming" / "report.md").is_file())
         events = [json.loads(line)["event"] for log in (self.root / "runs").glob("*.jsonl")
                   for line in log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(events.count("idle_deferred"), 1)
         self.assertEqual(events.count("idle_published"), 1)
+
+    def test_idle_profile_selects_goals_and_catalog_without_changing_worker(self):
+        file = self.root / "profile.json"
+        file.write_text(json.dumps({
+            "id": "test-profile", "source": ".", "base_branch": "main",
+            "catalog": "workspace/alternate/views", "allowed_paths": ["workspace/alternate"],
+            "goals": {"by-subject": {"description": "Order by subject", "acceptance": ["Order fixture"]}},
+            "test_commands": [["python", "-m", "unittest"]], "publication": "local",
+        }), encoding="utf-8")
+        self.assertEqual(main(["--demo-idle", "--idle-profile", str(file)]), 0, self.errors.getvalue())
+        self.assertFalse(self.catalog.exists())
+        self.assertTrue((self.root / "workspace" / "alternate" / "views" / "by-subject" / "report.md").is_file())
+        file.write_text(file.read_text(encoding="utf-8").replace("workspace/alternate/views", "../views"),
+                        encoding="utf-8")
+        self.assertEqual(main(["--demo-idle", "--idle-profile", str(file)]), 2)
+
+    def test_restart_reconciles_atomic_publication_before_database_commit(self):
+        from assistant_lab.idle import _bundle_digest, _next_attempt, _stage_view
+
+        profile = load_idle_profile(None, demo=False)
+        catalog = self.root / profile.catalog
+        state = MemoryAttempts()
+        identity = profile.identity(self.root)
+        attempt = state.start("upcoming", "goal", ["check"], "base", identity, "run")
+        rule = {"status": "open", "sort_by": "due", "descending": False}
+        target = catalog / "upcoming"
+        with _stage_view(catalog, "upcoming", rule, "run", SimpleNamespace(steps=3, tool_calls=2), False) as view:
+            state.save(attempt, checkpoint={"rule": rule, "bundle_digest": _bundle_digest(view)})
+            view.rename(target)
+        original = (target / "report.md").read_bytes()
+
+        goal, _, blocked = _next_attempt(state, profile, catalog, "base", identity)
+        self.assertEqual(goal.target, "completed")
+        self.assertFalse(blocked)
+        self.assertEqual(state.rows["upcoming"].status, "completed")
+        self.assertEqual(state.rows["upcoming"].attempt, 1)
+        self.assertEqual((target / "report.md").read_bytes(), original)
+        (target / "report.md").write_text("different", encoding="utf-8")
+        _next_attempt(state, profile, catalog, "base", identity)
+        self.assertEqual(state.rows["upcoming"].reason, "artifact_mismatch")
+        waiting = state.start("completed", "goal", ["check"], "old-base", identity, "other")
+        state.save(waiting, status="paused", reason="owner_priority")
+        _next_attempt(state, profile, catalog, "base", identity)
+        self.assertEqual(state.rows["completed"].reason, "base_changed")
 
     def test_postgres_unavailable_stops_idle_while_demo_stays_offline(self):
         env = self.root / ".env"

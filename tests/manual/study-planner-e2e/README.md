@@ -153,7 +153,12 @@ Get-Content -Encoding utf8 -LiteralPath (Join-Path $viewDir 'report.md')
 & $python -m study_planner --catalog $catalog --view $view
 ```
 
-Сценарий сохраняет результаты в `runs/study-planner-e2e/` внутри клона. В `$evidence/runs` можно посмотреть JSONL. В отложенном запуске ожидаются `gateway_request`, успешные `list_work` и `propose_view`, затем `idle_deferred`. У опубликованного запуска должны быть успешное предложение и `idle_published`. В `report.md` записан ID, по которому можно найти журнал опубликованного запуска.
+Сценарий сохраняет результаты в `runs/study-planner-e2e/` внутри клона. После
+выполнения поручения первый worker завершается. Проверка читает из PostgreSQL
+статус `paused`, затем запускает новый worker. В JSONL той же попытки видны
+`idle_deferred`, `idle_resumed` и `idle_published`. В dashboard сохраняются ID
+задачи, номер попытки и история `running → paused → running → completed`.
+В `report.md` записан ID журнала опубликованной попытки.
 
 При ошибке посмотрите `runs/study-planner-e2e/idle-priority.log` и последние события из нового каталога. Отправьте нам хеш коммита, ID модели, `PASS` или первую ошибку, первое выбранное и опубликованное представления (если были) и путь `Evidence directory`. Профили `deploy/.env` и `deploy/assistant.env` содержат секреты и остаются на компьютере.
 

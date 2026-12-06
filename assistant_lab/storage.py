@@ -7,13 +7,18 @@ its assistant_lab schema and its own migrations.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
 from typing import Any, Iterator
 from uuid import UUID, uuid4
+
+from .activity import ActivityBusy
+from .config import ConfigError
+from .idle_state import IDLE_DDL, IdleProjectState
+from .providers import ModelError
 
 
 class StorageError(RuntimeError):
@@ -59,6 +64,8 @@ _USAGE_FIELDS = frozenset({"model", "request_id", "status", "duration_ms",
                            "reserved_tokens", "usage_known"})
 _MAX_TEXT = 65_536
 _IDLE_LOCK_NAMESPACE = 724816204
+_IDLE_PROJECT_NAMESPACE = 724816205
+SCHEMA_VERSION = 2
 
 
 def checked_text(value: object, name: str, max_bytes: int = _MAX_TEXT) -> str:
@@ -242,9 +249,13 @@ class PostgresStore:
             for statement in _DDL:
                 conn.execute(statement)
             versions = conn.execute("SELECT version FROM assistant_lab.schema_version ORDER BY version").fetchall()
-            if any(row["version"] != 1 for row in versions):
+            if any(row["version"] not in (1, SCHEMA_VERSION) for row in versions):
                 raise StorageError("Версия схемы не поддерживается этим приложением.")
             conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(1) ON CONFLICT DO NOTHING")
+            for statement in IDLE_DDL:
+                conn.execute(statement)
+            conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(%s) ON CONFLICT DO NOTHING",
+                         (SCHEMA_VERSION,))
 
     def list_conversations(self, owner_id: str) -> list[dict]:
         with self.connection() as conn:
@@ -423,15 +434,32 @@ class PostgresStore:
             return self._has_active_tasks(conn, owner_id)
 
     @contextmanager
-    def idle_publication(self, owner_id: str) -> Iterator[bool]:
+    def idle_publication(self, owner_id: str, *, state: IdleProjectState | None = None) -> Iterator[bool]:
         """Hold the enqueue gate across the final check and atomic rename."""
         owner_id = _owner(owner_id)
-        with self.connection() as conn:
+        connection = self.connection() if state is None else nullcontext(state.conn)
+        with connection as conn, conn.transaction():
             # Read a fresh snapshot after acquiring the gate.
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             lock = conn.execute("SELECT pg_try_advisory_xact_lock(%s, hashtext(%s)) AS acquired",
                                 (_IDLE_LOCK_NAMESPACE, owner_id)).fetchone()
             yield lock["acquired"] and not self._has_active_tasks(conn, owner_id)
+
+    @contextmanager
+    def idle_project(self, owner_id: str, project: str) -> Iterator[IdleProjectState | None]:
+        owner_id = _owner(owner_id)
+        project = checked_text(project, "project", 64)
+        worker_error = None
+        with self.connection() as conn:
+            with conn.transaction():
+                lock = conn.execute("SELECT pg_try_advisory_lock(%s, hashtext(%s)) AS acquired",
+                                    (_IDLE_PROJECT_NAMESPACE, json.dumps([owner_id, project]))).fetchone()
+            try:
+                yield IdleProjectState(conn, owner_id, project) if lock["acquired"] else None
+            except (ActivityBusy, ConfigError, ModelError, OSError, ValueError) as error:
+                worker_error = error
+        if worker_error is not None:
+            raise worker_error
 
     def get_task(self, owner_id: str, task_id: str) -> Task:
         owner_id, task_id = _owner(owner_id), checked_id(task_id)
@@ -814,15 +842,33 @@ class PostgresStore:
             raise StorageError("Для дашборда допустимо от 1 до 1000 задач.")
         with self.connection() as conn:
             rows = conn.execute("""WITH recent AS (
-                SELECT id,status,created_at FROM assistant_lab.tasks WHERE owner_id=%s
+                SELECT id,status,created_at,'owner' AS kind,NULL::text AS project,NULL::text AS goal,
+                       NULL::integer AS attempt,NULL::text AS reason
+                FROM assistant_lab.tasks WHERE owner_id=%s
+                UNION ALL
+                SELECT t.id,a.status,t.created_at,'idle',t.project,t.goal,a.attempt,a.reason
+                FROM assistant_lab.idle_tasks t JOIN assistant_lab.idle_attempts a
+                    ON a.task_id=t.id AND a.attempt=t.current_attempt
+                WHERE t.owner_id=%s
                 ORDER BY created_at DESC,id LIMIT %s)
-                SELECT t.id,t.status,t.created_at,count(u.id) AS requests,
-                  count(u.id) FILTER(WHERE u.record->>'total_tokens' IS NULL) AS unknown_requests,
-                  coalesce(sum((u.record->>'total_tokens')::bigint),0) AS measured_tokens,
-                  coalesce(sum((u.record->>'reserved_tokens')::bigint)
-                    FILTER(WHERE u.record->>'total_tokens' IS NULL),0) AS unknown_reserve,
-                  coalesce(sum((u.record->>'duration_ms')::numeric),0) AS duration_ms
-                FROM recent t LEFT JOIN assistant_lab.model_usage u ON u.task_id=t.id AND u.owner_id=%s
-                GROUP BY t.id,t.status,t.created_at ORDER BY t.created_at DESC,t.id""",
-                                (owner_id, limit, owner_id)).fetchall()
+                SELECT t.*, usage.requests,usage.unknown_requests,usage.measured_tokens,
+                       usage.unknown_reserve,usage.duration_ms, history.attempts
+                FROM recent t
+                LEFT JOIN LATERAL (
+                    SELECT count(u.id) AS requests,
+                      count(u.id) FILTER(WHERE u.record->>'total_tokens' IS NULL) AS unknown_requests,
+                      coalesce(sum((u.record->>'total_tokens')::bigint),0) AS measured_tokens,
+                      coalesce(sum((u.record->>'reserved_tokens')::bigint)
+                        FILTER(WHERE u.record->>'total_tokens' IS NULL),0) AS unknown_reserve,
+                      coalesce(sum((u.record->>'duration_ms')::numeric),0) AS duration_ms
+                    FROM assistant_lab.model_usage u WHERE u.task_id=t.id AND u.owner_id=%s
+                ) usage ON t.kind='owner'
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(jsonb_build_object('attempt',a.attempt,'status',a.status,'reason',a.reason,
+                       'run_id',a.run_id,'base_commit',a.base_commit,'transitions',a.transitions)
+                       ORDER BY a.attempt DESC) AS attempts
+                    FROM assistant_lab.idle_attempts a WHERE a.task_id=t.id
+                ) history ON t.kind='idle'
+                ORDER BY t.created_at DESC,t.id""",
+                                (owner_id, owner_id, limit, owner_id)).fetchall()
             return [{**row, "id": str(row["id"])} for row in rows]

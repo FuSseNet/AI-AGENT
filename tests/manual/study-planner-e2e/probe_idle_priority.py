@@ -93,17 +93,18 @@ def main():
                 require(task.status == "completed" and task.run_id is not None,
                         f"Idle resumed before the task completed: {task.status}, {task.error_code}.")
                 first_name, first_run = staged[0]
+                require((name, run_id) == (first_name, first_run), "Restart started a new background attempt.")
                 first_events = events_for(root, first_run)
-                require("idle_deferred" in first_events and "idle_published" not in first_events,
-                        "The first attempt was not deferred.")
+                require("idle_deferred" in first_events and "idle_resumed" in first_events
+                        and "idle_published" not in first_events, "The saved attempt was not resumed.")
                 require(not (catalog / first_name).exists(),
                         "The deferred attempt left a published view.")
                 print(f"Verified idle_deferred, then task {task.id} completed, then prepared {name}.", flush=True)
             yield view
 
-    def worker():
+    def worker(*options):
         try:
-            outcome.put(cli.main(["--idle", "--idle-interval", "1", "--owner", owner, "--env-file", str(env_file)]))
+            outcome.put(cli.main(["--idle", "--owner", owner, "--env-file", str(env_file), *options]))
         except BaseException as error:
             outcome.put(error)
         finally:
@@ -149,12 +150,24 @@ def main():
             task_id = asyncio.run(submit_from_tui(AssistantService(store), owner, env_file))
         finally:
             release.set()
-        require(finished.wait(240), "Idle did not finish within 240 seconds after submission.")
+        require(finished.wait(240), "The first worker did not finish after serving the owner task.")
+        check_worker()
+        paused, = [row for row in store.dashboard(owner) if row["kind"] == "idle"]
+        require((paused["status"], paused["reason"], paused["attempt"]) == ("paused", "owner_priority", 1),
+                "The dashboard did not retain the paused background task.")
+        finished.clear()
+        Thread(target=worker, args=("--idle-interval", "1"), daemon=True).start()
+        require(finished.wait(240), "The restarted worker did not finish.")
         check_worker()
 
     require(len(staged) >= 2, "Idle did not retry publication after the TUI task.")
     view_name, published_run = staged[1]
     require("idle_published" in events_for(root, published_run), "The resumed run did not publish.")
+    resumed, = [row for row in store.dashboard(owner) if row["id"] == paused["id"]]
+    require((resumed["status"], resumed["attempt"]) == ("completed", 1),
+            "The dashboard did not retain the identity of the completed background task.")
+    require([entry["status"] for entry in resumed["attempts"][0]["transitions"]]
+            == ["running", "paused", "running", "completed"], "The dashboard lost the attempt history.")
     target = root / "study_planner" / "views" / view_name
     require((target / "view.json").is_file() and (target / "report.md").is_file(),
             "The resumed run did not publish both files.")

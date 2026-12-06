@@ -38,7 +38,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("task", nargs="?", help="Поручение для настоящей модели")
     modes = result.add_mutually_exclusive_group()
     modes.add_argument("--demo", action="store_true", help="Сценарная имитация без модели и сети")
-    modes.add_argument("--idle", action="store_true", help="Выполнить поручение из очереди или развивать Study Planner")
+    modes.add_argument("--idle", action="store_true", help="Выполнить поручение или развивать фоновый проект")
     modes.add_argument("--add-task", metavar="ТЕКСТ", help="Записать поручение для последующего выполнения")
     modes.add_argument("--add-demo-task", action="store_true", help="Записать учебное поручение по README для --demo-idle")
     modes.add_argument("--list-tasks", action="store_true", help="Показать сохранённые поручения и пути к результатам")
@@ -51,6 +51,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--idle-interval", metavar="СЕКУНДЫ",
                         help="Повторять автономные циклы с паузой до выполнения плана")
     result.add_argument("--owner", help="Профиль PostgreSQL для --idle (по умолчанию local-owner)")
+    result.add_argument("--idle-profile", type=Path, help="JSON с настройками фонового проекта")
     modes.add_argument("--demo-search", metavar="ТЕКСТ",
                        help="Сценарное демо: найти фразу через MCP, прочитать строку и сохранить отчёт")
     modes.add_argument("--check", action="store_true", help="Проверить API и показать доступные модели")
@@ -180,6 +181,8 @@ def _main(argv, trace_stack, trace_state) -> int:
         arg_parser.error("Текст нового поручения указывается в --add-task.")
     if args.idle_interval is not None and not idle_mode:
         arg_parser.error("--idle-interval применяется с --idle или --demo-idle.")
+    if args.idle_profile is not None and not idle_mode:
+        arg_parser.error("--idle-profile применяется с --idle или --demo-idle.")
     if args.owner is not None and not args.idle:
         arg_parser.error("--owner применяется с --idle.")
     if idle_mode and (args.task is not None or args.project is not None):
@@ -302,7 +305,7 @@ def _main(argv, trace_stack, trace_state) -> int:
             owner_id = args.owner if args.owner is not None else "local-owner"
             return run_idle(ROOT, model_factory, demo=args.demo_idle, max_steps=max_steps, max_calls=max_calls,
                             read_budget=read_budget, secret=secret, interval=interval, context_tokens=context_tokens,
-                            runtime=runtime, owner_id=owner_id)
+                            runtime=runtime, owner_id=owner_id, profile_file=args.idle_profile)
 
         model = model_factory()
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]

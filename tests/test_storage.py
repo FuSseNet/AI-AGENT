@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from assistant_lab.dashboard import render_dashboard
 from assistant_lab.storage import PostgresStore, StorageError, StorageUnavailable
 
 
@@ -98,9 +99,54 @@ class PostgresIntegrationTests(unittest.TestCase):
 
     def tearDown(self):
         with self.store.connection() as conn:
-            for table in ("operations", "model_usage", "messages", "runs", "tasks", "conversations", "memories"):
+            for table in ("operations", "model_usage", "messages", "runs", "tasks", "conversations", "memories",
+                          "idle_tasks"):
                 # Identifiers here are literal constants, never user input.
                 conn.execute(f"DELETE FROM assistant_lab.{table} WHERE owner_id=%s", (self.owner,))
+
+    def test_idle_task_and_attempt_history_survive_reconnection(self):
+        other = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
+        conversation = self.store.create_conversation(self.owner)
+        task = self.store.submit_task(self.owner, conversation.id, "Private owner prompt")
+        with self.store.idle_project(self.owner, "study-planner") as state:
+            self.assertEqual(state.attempts(), {})
+            with other.idle_project(self.owner, "study-planner") as busy:
+                self.assertIsNone(busy)
+            with other.idle_project(self.owner, "other-project") as independent:
+                self.assertIsNotNone(independent)
+            idle = state.start("upcoming", "<Upcoming>", ["Check order"], "base", "identity", uuid4().hex)
+            state.save(idle, status="paused", reason="owner_priority", checkpoint={"rule": {"ok": True}})
+            with self.store.idle_publication(self.owner, state=state) as allowed:
+                self.assertFalse(allowed)
+        rows = other.dashboard(self.owner)
+        idle_row = next(row for row in rows if row["kind"] == "idle")
+        self.assertEqual((idle_row["id"], idle_row["status"], idle_row["attempt"], idle_row["reason"]),
+                         (idle.task_id, "paused", 1, "owner_priority"))
+        self.assertIsNone(idle_row["requests"])
+        html = render_dashboard(rows)
+        self.assertIn("&lt;Upcoming&gt;", html)
+        self.assertNotIn("Private owner prompt", html)
+        self.assertEqual(other.dashboard("other-" + self.owner), [])
+        self.assertEqual(other.claim_task(self.owner).id, task.id)
+        other.finish_task(self.owner, task.id, "completed", {})
+
+        with other.idle_project(self.owner, "study-planner") as state:
+            saved = state.attempts()["upcoming"]
+            self.assertEqual(saved.checkpoint, {"rule": {"ok": True}})
+            with other.idle_publication(self.owner, state=state) as allowed:
+                self.assertTrue(allowed)
+            saved = state.save(saved, status="running", reason=None)
+            state.save(saved, status="failed", reason="test_error")
+            retry = state.start("upcoming", "<Upcoming>", ["Check order"], "base", "identity", uuid4().hex)
+            self.assertEqual(retry.task_id, saved.task_id)
+            self.assertEqual(retry.attempt, 2)
+            state.save(retry, status="completed", artifacts={"report": "views/upcoming/report.md"})
+        row = next(row for row in self.store.dashboard(self.owner) if row["kind"] == "idle")
+        self.assertEqual((row["status"], row["attempt"]), ("completed", 2))
+        latest, first = row["attempts"]
+        self.assertEqual(latest["status"], "completed")
+        self.assertEqual([entry["status"] for entry in first["transitions"]],
+                         ["running", "paused", "running", "failed"])
 
     def test_history_survives_new_store_and_owner_isolation(self):
         conversation = self.store.create_conversation(self.owner)

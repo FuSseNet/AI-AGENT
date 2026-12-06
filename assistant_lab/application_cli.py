@@ -12,7 +12,7 @@ from threading import Event, Thread
 from .config import ConfigError, load_env
 from .service import AssistantService
 from .runtime import RuntimeConfig, build_service
-from .storage import PostgresStore, StorageError
+from .storage import PostgresStore, SCHEMA_VERSION, StorageError
 from .workflows import WorkflowError
 
 
@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             service = AssistantService(store)
         if args.action == "db-init":
             store.initialize_schema()
-            output = {"ok": True, "schema_version": 1}
+            output = {"ok": True, "schema_version": SCHEMA_VERSION}
         elif args.action == "session-new":
             output = asdict(service.new_conversation(args.owner))
         elif args.action == "chat":

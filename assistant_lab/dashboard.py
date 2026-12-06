@@ -6,15 +6,31 @@ from html import escape
 
 
 def render_dashboard(rows: list[dict]) -> str:
-    measured = sum(int(r["measured_tokens"]) for r in rows)
-    unknown = sum(int(r["unknown_requests"]) for r in rows)
-    requests = sum(int(r["requests"]) for r in rows)
-    reserve = sum(int(r["unknown_reserve"]) for r in rows)
+    owner_rows = [row for row in rows if row.get("kind") != "idle"]
+    measured = sum(int(r["measured_tokens"]) for r in owner_rows)
+    unknown = sum(int(r["unknown_requests"]) for r in owner_rows)
+    requests = sum(int(r["requests"]) for r in owner_rows)
+    reserve = sum(int(r["unknown_reserve"]) for r in owner_rows)
     body = []
     for row in rows:
-        cells = [row["id"], row["status"], row["requests"], row["measured_tokens"],
-                 row["unknown_requests"], row["unknown_reserve"], f'{float(row["duration_ms"])/1000:.2f}']
-        body.append("<tr>" + "".join("<td>" + escape(str(c)) + "</td>" for c in cells) + "</tr>")
+        idle = row.get("kind") == "idle"
+        usage = ["—"] * 5 if idle else [row["requests"], row["measured_tokens"], row["unknown_requests"],
+                                         row["unknown_reserve"], f'{float(row["duration_ms"])/1000:.2f}']
+        cells = [row["id"], "Фоновая (idle)" if idle else "Поручение", row.get("project"), row.get("goal"),
+                 row["status"], row.get("attempt"), row.get("reason"), *usage]
+        history = []
+        for item in row.get("attempts") or ():
+            transitions = []
+            for entry in item["transitions"]:
+                label = f'{entry["time"]} · {entry["status"]}'
+                if entry.get("reason"):
+                    label += f' · {entry["reason"]}'
+                transitions.append(f"<li>{escape(label)}</li>")
+            label = escape(f'{item["attempt"]}. {item["status"]} · {item["run_id"]} · {item["base_commit"]}')
+            history.append(f'<li>{label}<ul>{"".join(transitions)}</ul></li>')
+        details = f'<details><summary>Попытки</summary><ul>{"".join(history)}</ul></details>' if history else "—"
+        body.append("<tr>" + "".join("<td>" + escape(str(c)) + "</td>" if c is not None else "<td>—</td>"
+                                     for c in cells) + "<td>" + details + "</td></tr>")
     return """<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -34,6 +50,8 @@ table{border-collapse:collapse;width:100%;margin-top:2rem;font-size:14px}td,th{p
         '<p>Неизвестный расход не считается нулевым. Резерв — оценка приложения. '
         'Длительность ниже — сумма запросов к шлюзу. Денежная стоимость локального оборудования '
         'не рассчитана; эти токены не являются денежным счётом провайдера.</p>'
-        '<div class="scroll"><table><thead><tr><th>Задача</th><th>Статус</th><th>Запросы</th>'
-        '<th>Токены</th><th>Без usage</th><th>Резерв</th><th>Шлюз, сек</th></tr></thead><tbody>'
+        '<p>Расход фоновых задач записывается в JSONL и LiteLLM.</p>'
+        '<div class="scroll"><table><thead><tr><th>Задача</th><th>Тип</th><th>Проект</th><th>Цель</th>'
+        '<th>Статус</th><th>Попытка</th><th>Причина</th><th>Запросы</th>'
+        '<th>Токены</th><th>Без usage</th><th>Резерв</th><th>Шлюз, сек</th><th>История</th></tr></thead><tbody>'
         + "".join(body) + '</tbody></table></div></html>')

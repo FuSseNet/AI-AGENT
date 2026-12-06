@@ -1,12 +1,14 @@
 """Автономная разработка представлений Study Planner."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 from itertools import product
 import json
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from study_planner import SORT_FIELDS, STATUSES, check_view_name, load_view
@@ -16,6 +18,7 @@ from .activity import ActivityBusy, activity, check_regular_file, ensure_directo
 from .agent import AgentRunner, SYSTEM_PROMPT
 from .config import ConfigError
 from .events import EventLog
+from .idle_profile import load_idle_profile
 from .owner import prepare_context, run_assignment
 from .providers import DemoModel
 from .runtime import build_service
@@ -24,8 +27,10 @@ from .task_queue import TaskQueue
 
 
 class ViewTools:
-    def __init__(self, pending: list[str]):
+    def __init__(self, pending: list[str], goals=None, on_proposal=None):
         self.pending = pending
+        self.goals = {name: BACKLOG[name][0] for name in pending} if goals is None else goals
+        self.on_proposal = on_proposal
         self.proposal = None
 
     @property
@@ -47,7 +52,7 @@ class ViewTools:
 
     def execute(self, name, arguments):
         if name == "list_work" and arguments == {}:
-            return {"ok": True, "tasks": [{"name": key, "goal": BACKLOG[key][0]} for key in self.pending]}
+            return {"ok": True, "tasks": [{"name": key, "goal": self.goals[key]} for key in self.pending]}
         if name != "propose_view" or not isinstance(arguments, dict):
             return {"ok": False, "error": "Ожидается предложение представления."}
         key = arguments.get("name")
@@ -60,7 +65,9 @@ class ViewTools:
             return {"ok": False, "error": str(error)}
         if not passed:
             return {"ok": False, "error": "Фильтр или порядок на контрольных данных расходится с целью.",
-                    "goal": BACKLOG[key][0]}
+                    "goal": self.goals[key]}
+        if self.on_proposal is not None:
+            self.on_proposal(rule)
         self.proposal = key, rule
         return {"ok": True, "status": "validated", "name": key}
 
@@ -81,10 +88,10 @@ class IdleDemoModel(DemoModel):
         return {"role": "assistant", "content": "Проверка предложения завершена."}
 
 
-def _pending_work(catalog: Path) -> list[str]:
+def _pending_work(catalog: Path, names=BACKLOG) -> list[str]:
     ensure_directory(catalog)
     pending = []
-    for name in BACKLOG:
+    for name in names:
         check_view_name(name)
         directory = catalog / name
         try:
@@ -121,17 +128,195 @@ def _stage_view(catalog, name, rule, run_id, result, demo):
                   f"Запуск: {run_id}.\n\nПроверены прямая и обратная последовательности "
                   f"из {len(CHECK_TASKS)} учебных заданий и пустой список. "
                   f"Ожидаемый порядок на контрольной выборке: {', '.join(BACKLOG[name][1])}.\n\n"
-                  f"Обращений к модели: {result.steps}. Вызовов инструментов: {result.tool_calls}.\n")
+                  + (f"Обращений к модели: {result.steps}. Вызовов инструментов: {result.tool_calls}.\n"
+                     if result.steps is not None else "Счётчики модели доступны в журнале запуска.\n"))
         (view / "report.md").write_text(report, encoding="utf-8")
         yield view
 
 
-def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budget, secret, context_tokens,
-           service, executor, owner_id):
+def _run_view(model, tools, log, run_id, busy, *, max_steps, max_calls, context_tokens, project_id):
+    prompt = (SYSTEM_PROMPT + f"\nРазвивай свой проект {project_id}. Посмотри list_work, "
+              "выбери одну задачу и предложи её реализацию через propose_view. При ошибке "
+              "исправь правило. После проверки заверши ответ.")
+    runner = AgentRunner(model, tools, log, max_steps=max_steps, max_tool_calls=max_calls,
+                         on_event=print, should_yield=busy, system_prompt=prompt,
+                         context_manager=prepare_context(model, run_id, log, context_tokens))
+    return runner.run("Реализуй одно новое представление списка заданий.")
+
+
+def _run_id():
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{uuid4().hex[:8]}"
+
+
+def _bundle_digest(view):
+    ensure_directory(view)
+    digest = sha256()
+    for name in ("view.json", "report.md"):
+        path = view / name
+        if not 0 < check_regular_file(path).st_size <= 16384:
+            raise ConfigError("Некорректный артефакт фоновой задачи.")
+        digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _bundle_matches(target, attempt):
+    expected = (attempt.checkpoint or {}).get("bundle_digest")
+    if not expected or not target.exists():
+        return False
+    try:
+        return _bundle_digest(target) == expected
+    except (OSError, ConfigError):
+        return False
+
+
+def _next_attempt(state, profile, catalog, base, identity):
+    attempts = state.attempts()
+    goals = {goal.target: goal for goal in profile.goals}
+    pending = set(_pending_work(catalog, (name for name in goals if name not in attempts)))
+    resumable = set()
+    blocked = False
+    for name, attempt in attempts.items():
+        if name not in goals:
+            continue
+        target = catalog / name
+        if attempt.status == "needs_review":
+            blocked = True
+            continue
+        reason = None
+        if attempt.identity != identity:
+            reason = "project_changed"
+        elif attempt.status == "completed":
+            if _bundle_matches(target, attempt):
+                continue
+            reason = "artifact_mismatch"
+        elif attempt.base_commit != base:
+            reason = "base_changed"
+        elif target.exists() or target.is_symlink():
+            if _bundle_matches(target, attempt):
+                state.save(attempt, status="completed", reason=None)
+                continue
+            reason = "artifact_mismatch"
+        if reason is not None:
+            state.save(attempt, status="needs_review", reason=reason)
+            blocked = True
+        elif attempt.status == "failed":
+            pending.add(name)
+        else:
+            resumable.add(name)
+    for name, goal in goals.items():
+        if name in resumable:
+            return goal, attempts[name], False
+    for name, goal in goals.items():
+        if name in pending:
+            return goal, None, False
+    return None, None, blocked
+
+
+def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, owner_pending, publish_gate,
+                     *, demo, secret, runner_options):
+    base = profile.revision(root)
+    identity = profile.identity(root)
+    goal, attempt, blocked = _next_attempt(state, profile, catalog, base, identity)
+    if goal is None:
+        return "failed" if blocked else ("queued" if owner_pending() else "finished")
+    if busy():
+        return "queued" if owner_pending() else "busy"
+    if attempt is None:
+        attempt = state.start(goal.target, goal.description, goal.acceptance, base, identity, _run_id())
+    else:
+        attempt = state.save(attempt, status="running", reason=None)
+    run_id = attempt.run_id
+    log = EventLog(runs / f"{run_id}.jsonl", secrets=[secret] if secret else [])
+
+    def pause():
+        state.save(attempt, status="paused", reason="owner_priority")
+        outcome = "queued" if owner_pending() else "busy"
+        log.emit("idle_deferred", status=outcome)
+        return outcome
+
+    def checkpoint(rule):
+        nonlocal attempt
+        attempt = state.save(attempt, checkpoint={"rule": rule})
+
+    if attempt.checkpoint is None:
+        tools = ViewTools([goal.target], {goal.target: goal.description}, checkpoint)
+        result = _run_view(model_factory(), tools, log, run_id, busy, project_id=profile.id, **runner_options)
+        if result.status == "yielded":
+            return pause()
+        if result.status != "completed" or not tools.proposal:
+            reason = "missing_proposal" if result.status == "completed" else result.status
+            state.save(attempt, status="failed", reason=reason, checkpoint=None)
+            print(result.final_text)
+            return "failed"
+        attempt = state.save(attempt, checkpoint={**attempt.checkpoint, "steps": result.steps,
+                                                 "tool_calls": result.tool_calls})
+    else:
+        log.emit("idle_resumed", status="running")
+
+    saved = attempt.checkpoint
+    rule = saved.get("rule")
+    try:
+        valid = check_view(goal.target, rule)
+    except ValueError:
+        valid = False
+    if not valid:
+        state.save(attempt, status="needs_review", reason="checkpoint_invalid")
+        return "failed"
+    result = SimpleNamespace(steps=saved.get("steps"), tool_calls=saved.get("tool_calls"))
+    if busy():
+        return pause()
+    target = catalog / goal.target
+    try:
+        with _stage_view(catalog, goal.target, rule, run_id, result, demo) as view:
+            digest = _bundle_digest(view)
+            if saved.get("bundle_digest", digest) != digest:
+                state.save(attempt, status="needs_review", reason="artifact_mismatch")
+                return "failed"
+            artifacts = {"view": (target / "view.json").relative_to(root).as_posix(),
+                         "report": (target / "report.md").relative_to(root).as_posix()}
+            attempt = state.save(attempt, checkpoint={**saved, "bundle_digest": digest}, artifacts=artifacts)
+            with activity(runs, exclusive=True):
+                if profile.revision(root) != base:
+                    state.save(attempt, status="needs_review", reason="base_changed")
+                    return "failed"
+                if target.exists() or target.is_symlink():
+                    state.save(attempt, status="needs_review", reason="artifact_mismatch")
+                    return "failed"
+                with publish_gate(state) as allowed:
+                    if allowed:
+                        view.rename(target)
+            if not allowed:
+                return pause()
+    except ActivityBusy:
+        return pause()
+    except (OSError, ConfigError):
+        state.save(attempt, status="paused", reason="publication_io")
+        log.emit("idle_deferred", status="publication_io")
+        raise
+    state.save(attempt, status="completed", reason=None)
+    log.emit("idle_published", status="completed")
+    print(f"Добавлено представление {goal.target}. Отчёт: {target / 'report.md'}")
+    return "published"
+
+
+def _cycle(queue, runs, catalog, model_factory, *, profile, demo, max_steps, max_calls, read_budget, secret,
+           context_tokens, service, executor, owner_id):
     store = service.store if service is not None else None
 
     def postgres_busy():
         return store is not None and store.has_active_tasks(owner_id)
+
+    def owner_pending():
+        return queue.has_pending(demo) or postgres_busy()
+
+    @contextmanager
+    def publish_gate(state):
+        if queue.has_pending(demo):
+            yield False
+            return
+        with store.idle_publication(owner_id, state=state) as allowed:
+            yield allowed
 
     def busy():
         try:
@@ -156,7 +341,7 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
     if task is not None:
         print(f"Выполняю поручение владельца #{task['id']}.")
         try:
-            success = run_assignment(queue.root, DemoModel() if demo else model,
+            success = run_assignment(queue.root, DemoModel() if demo else model_factory(),
                                      project=Path(task["project"]), task=task["task"], skill_mode=not demo,
                                      max_steps=max_steps, max_calls=max_calls, read_budget=read_budget,
                                      secret=secret, run_id=task["run_id"], queued=True, context_tokens=context_tokens)
@@ -168,28 +353,28 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
         print(f"Поручение #{task['id']}: {'done' if success else 'failed'}.")
         return "owner_done" if success else "owner_failed"
 
-    pending = _pending_work(catalog)
+    runner_options = dict(max_steps=max_steps, max_calls=max_calls, context_tokens=context_tokens)
+    if store is not None:
+        with store.idle_project(owner_id, profile.id) as state:
+            if state is None:
+                return "busy"
+            return _persistent_view(state, profile, queue.root, catalog, runs, model_factory, busy, owner_pending,
+                                    publish_gate, demo=demo, secret=secret, runner_options=runner_options)
+
+    goals = {goal.target: goal.description for goal in profile.goals}
+    pending = _pending_work(catalog, goals)
     if not pending:
         with activity(runs, exclusive=True):
             if queue.has_pending(demo):
                 return "queued"
-        if postgres_busy():
-            return "queued"
-        print("План Study Planner выполнен.")
+        print(f"План {profile.id} выполнен.")
         return "finished"
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{stamp}-{uuid4().hex[:8]}"
-    tools = ViewTools(pending)
+    run_id = _run_id()
+    tools = ViewTools(pending, goals)
     log = EventLog(runs / f"{run_id}.jsonl", secrets=[secret] if secret else [])
-    prompt = (SYSTEM_PROMPT + "\nРазвивай свой проект Study Planner. Посмотри list_work, "
-              "выбери одну задачу и предложи её реализацию через propose_view. При ошибке "
-              "исправь правило. После проверки заверши ответ.")
-    runner = AgentRunner(model, tools, log, max_steps=max_steps, max_tool_calls=max_calls,
-                         on_event=print, should_yield=busy, system_prompt=prompt,
-                         context_manager=prepare_context(model, run_id, log, context_tokens))
-    result = runner.run("Реализуй одно новое представление списка заданий.")
+    result = _run_view(model_factory(), tools, log, run_id, busy, project_id=profile.id, **runner_options)
     if result.status == "yielded":
-        if queue.has_pending(demo) or postgres_busy():
+        if owner_pending():
             log.emit("idle_deferred", status="queued")
             return "queued"
         raise ActivityBusy
@@ -207,14 +392,7 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
                 target = catalog / name
                 if target.exists() or target.is_symlink():
                     raise ConfigError(f"Путь представления {name} уже занят.")
-                publication = store.idle_publication(owner_id) if store is not None else nullcontext(True)
-                with publication as allowed:
-                    if allowed:
-                        view.rename(target)
-            if not allowed:
-                outcome = "queued" if postgres_busy() else "busy"
-                log.emit("idle_deferred", status=outcome)
-                return outcome
+                view.rename(target)
     except ActivityBusy:
         log.emit("idle_deferred", status="busy")
         raise
@@ -224,16 +402,19 @@ def _cycle(queue, runs, catalog, model, *, demo, max_steps, max_calls, read_budg
 
 
 def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, secret, context_tokens,
-             interval=None, runtime=None, owner_id="local-owner"):
+             interval=None, runtime=None, owner_id="local-owner", profile_file=None):
     runs = root / "runs"
     queue = TaskQueue(root)
     service, executor = build_service(runtime) if runtime is not None else (None, None)
-    catalog = root / "workspace" / "idle-demo" / "views" if demo else root / "study_planner" / "views"
+    profile = load_idle_profile(profile_file, demo=demo)
+    catalog = root / profile.catalog
+    if service is not None:
+        service.store.initialize_schema()
     while True:
         try:
             with activity(runs / "idle-worker", exclusive=True):
                 # Each separate assignment or pet-project cycle gets a fresh task budget.
-                outcome = _cycle(queue, runs, catalog, model_factory(), demo=demo, max_steps=max_steps,
+                outcome = _cycle(queue, runs, catalog, model_factory, profile=profile, demo=demo, max_steps=max_steps,
                                  max_calls=max_calls, read_budget=read_budget, secret=secret,
                                  context_tokens=context_tokens, service=service, executor=executor, owner_id=owner_id)
         except ActivityBusy:
