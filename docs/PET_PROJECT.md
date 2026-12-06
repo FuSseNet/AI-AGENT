@@ -151,6 +151,9 @@ PostgreSQL и одно значение `--owner`. По умолчанию ис�
 нельзя считать нулевым. Подробнее в [CONTEXT.md](CONTEXT.md) и
 [TRACING.md](TRACING.md).
 
+Полный сценарий с живой моделью, PostgreSQL и постановкой поручения из TUI
+описан в [инструкции E2E](../tests/manual/study-planner-e2e/README.md).
+
 ### Автоматические проверки
 
 ```powershell
