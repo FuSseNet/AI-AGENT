@@ -274,6 +274,8 @@ class TaskExecutor:
 
         if kind in {"chat", "sandbox"}:
             from .tool_registry import ToolRegistry
+            from .intime_tools import IntimeTools
+            tools = ToolRegistry(tools, IntimeTools(gateway.budget))
             from .web_search import WEB_SEARCH_PROMPT, load_web_search_tools
             web_tools = load_web_search_tools(cfg.values, budget=gateway.budget)
             if web_tools is not None:
