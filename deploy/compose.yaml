@@ -90,6 +90,60 @@ services:
         max-size: 10m
         max-file: "3"
 
+  searxng:
+    # Verified official DockerHub tag and multi-platform digest, 2026-12-06.
+    image: docker.io/searxng/searxng:2026.12.4-e734a72f5@sha256:a20a461d9fc6b6ac3715291d8aa2b180ba0ce479a0663cbe068a5ee95e77f7b9
+    profiles: [search]
+    restart: "no"
+    user: "977:977"
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'test "$${#SEARXNG_SECRET}" -ge 32 || { echo "Run scripts/configure_web_search.py first" >&2; exit 1; }; exec /usr/local/searxng/entrypoint.sh'
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+      SEARXNG_CONTACT_URL: ${SEARXNG_CONTACT_URL:-https://github.com/FuSseNet/AI-AGENT/issues}
+      SEARXNG_BASE_URL: http://127.0.0.1:${ASSISTANT_SEARXNG_PORT:-8088}/
+      SEARXNG_LIMITER: "false"
+      SEARXNG_PUBLIC_INSTANCE: "false"
+      SEARXNG_IMAGE_PROXY: "false"
+      FORCE_OWNERSHIP: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+      GRANIAN_WORKERS: "1"
+      GRANIAN_BLOCKING_THREADS: "2"
+      HOME: /tmp
+    ports:
+      - "127.0.0.1:${ASSISTANT_SEARXNG_PORT:-8088}:8080"
+    volumes:
+      - type: bind
+        source: ./searxng/settings.yml
+        target: /etc/searxng/settings.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - searxng-data:/var/cache/searxng
+    networks: [search-egress]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Initial application limits, not upstream minimum requirements.
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, /usr/local/searxng/.venv/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+
   phoenix:
     # Official stable release, optional until configure-tracing is run.
     # https://github.com/Arize-ai/phoenix/releases/tag/arize-phoenix-v22.1.0
@@ -146,3 +200,8 @@ services:
 
 volumes:
   postgres-data:
+  searxng-data:
+
+networks:
+  # Outbound internet for search, isolated from the database/gateway network.
+  search-egress:

@@ -136,6 +136,10 @@ class RunGuard:
 
 _DDL = (
     "CREATE SCHEMA IF NOT EXISTS assistant_lab",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.integration_credentials (
+           owner_id text NOT NULL, provider text NOT NULL, version bigint NOT NULL DEFAULT 0,
+           encrypted_credentials text, updated_at timestamptz NOT NULL DEFAULT now(),
+           PRIMARY KEY(owner_id,provider))""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.schema_version (
            version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())""",
     """CREATE TABLE IF NOT EXISTS assistant_lab.conversations (
