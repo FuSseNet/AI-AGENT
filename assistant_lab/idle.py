@@ -6,6 +6,7 @@ from hashlib import sha256
 from itertools import product
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -18,10 +19,12 @@ from .activity import ActivityBusy, activity, check_regular_file, ensure_directo
 from .agent import AgentRunner, SYSTEM_PROMPT
 from .config import ConfigError
 from .events import EventLog
+from .idle_patch import PatchRejected, prepare_patch
 from .idle_profile import load_idle_profile
 from .owner import prepare_context, run_assignment
 from .providers import DemoModel
 from .runtime import build_service
+from .sandbox import SandboxCleanupUnconfirmed
 from .skills import SkillError
 from .task_queue import TaskQueue
 
@@ -149,10 +152,14 @@ def _run_id():
     return f"{stamp}-{uuid4().hex[:8]}"
 
 
-def _bundle_digest(view):
+VIEW_FILES = {"view": "view.json", "report": "report.md"}
+PATCH_FILES = {"patch": "change.patch", "report": "report.md"}
+
+
+def _bundle_digest(view, files=VIEW_FILES):
     ensure_directory(view)
     digest = sha256()
-    for name in ("view.json", "report.md"):
+    for name in files.values():
         path = view / name
         if not 0 < check_regular_file(path).st_size <= 16384:
             raise ConfigError("Некорректный артефакт фоновой задачи.")
@@ -160,20 +167,27 @@ def _bundle_digest(view):
     return digest.hexdigest()
 
 
-def _bundle_matches(target, attempt):
+def _bundle_matches(target, attempt, files):
     expected = (attempt.checkpoint or {}).get("bundle_digest")
     if not expected or not target.exists():
         return False
     try:
-        return _bundle_digest(target) == expected
+        return _bundle_digest(target, files) == expected
     except (OSError, ConfigError):
         return False
 
 
-def _next_attempt(state, profile, catalog, base, identity):
+def _next_attempt(state, profile, catalog, base, identity, files=VIEW_FILES):
     attempts = state.attempts()
     goals = {goal.target: goal for goal in profile.goals}
-    pending = set(_pending_work(catalog, (name for name in goals if name not in attempts)))
+    new = goals.keys() - attempts.keys()
+    if profile.kind == "python-patch":
+        ensure_directory(catalog)
+        if any((catalog / name).exists() or (catalog / name).is_symlink() for name in new):
+            raise ConfigError("Комплект Python-патча уже существует без записи попытки.")
+        pending = set(new)
+    else:
+        pending = set(_pending_work(catalog, new))
     resumable = set()
     blocked = False
     for name, attempt in attempts.items():
@@ -187,13 +201,13 @@ def _next_attempt(state, profile, catalog, base, identity):
         if attempt.identity != identity:
             reason = "project_changed"
         elif attempt.status == "completed":
-            if _bundle_matches(target, attempt):
+            if _bundle_matches(target, attempt, files):
                 continue
             reason = "artifact_mismatch"
         elif attempt.base_commit != base:
             reason = "base_changed"
         elif target.exists() or target.is_symlink():
-            if _bundle_matches(target, attempt):
+            if _bundle_matches(target, attempt, files):
                 state.save(attempt, status="completed", reason=None)
                 continue
             reason = "artifact_mismatch"
@@ -213,15 +227,59 @@ def _next_attempt(state, profile, catalog, base, identity):
     return None, None, blocked
 
 
+def _publish_bundle(staged, target, files, state, attempt, profile, root, base, runs, publish_gate):
+    digest = _bundle_digest(staged, files)
+    saved = attempt.checkpoint or {}
+    if saved.get("bundle_digest", digest) != digest:
+        state.save(attempt, status="needs_review", reason="artifact_mismatch")
+        return "failed", attempt
+    with activity(runs, exclusive=True):
+        if profile.revision(root) != base:
+            state.save(attempt, status="needs_review", reason="base_changed")
+            return "failed", attempt
+        if target.exists() or target.is_symlink():
+            state.save(attempt, status="needs_review", reason="artifact_mismatch")
+            return "failed", attempt
+        # Commit the digest before entering the PostgreSQL publication transaction.
+        # A crash directly after rename must leave enough evidence to reconcile.
+        artifacts = {key: (target / name).relative_to(root).as_posix() for key, name in files.items()}
+        attempt = state.save(attempt, checkpoint={**saved, "bundle_digest": digest}, artifacts=artifacts)
+        with publish_gate(state) as allowed:
+            if not allowed:
+                return "paused", attempt
+            staged.rename(target)
+    return "published", attempt
+
+
+@contextmanager
+def _stage_patch(catalog, patch, paths, base, run_id):
+    with tempfile.TemporaryDirectory(dir=catalog, prefix=".staging-") as temporary:
+        staged = Path(temporary) / "bundle"
+        staged.mkdir()
+        (staged / "change.patch").write_bytes(patch)
+        (staged / "report.md").write_text(
+            "# Study Planner · overdue\n\n"
+            f"Базовый коммит `{base}`. Запуск `{run_id}`.\n\n"
+            f"Проверенные пути: {', '.join(paths)}.\n\n"
+            "Фиксированные проверки CLI пройдены в Docker sandbox. Они проверяют открытые задания "
+            "со сроками вчера, сегодня и завтра, завершённое задание, смену даты и прежнее представление all.\n",
+            encoding="utf-8",
+        )
+        yield staged
+
+
 def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, owner_pending, publish_gate,
                      *, demo, secret, runner_options):
     base = profile.revision(root)
     identity = profile.identity(root)
-    goal, attempt, blocked = _next_attempt(state, profile, catalog, base, identity)
+    patch_mode = profile.kind == "python-patch"
+    files = PATCH_FILES if patch_mode else VIEW_FILES
+    goal, attempt, blocked = _next_attempt(state, profile, catalog, base, identity, files)
     if goal is None:
         return "failed" if blocked else ("queued" if owner_pending() else "finished")
     if busy():
         return "queued" if owner_pending() else "busy"
+    resuming = attempt is not None
     if attempt is None:
         attempt = state.start(goal.target, goal.description, goal.acceptance, base, identity, _run_id())
     else:
@@ -229,17 +287,46 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
     run_id = attempt.run_id
     log = EventLog(runs / f"{run_id}.jsonl", secrets=[secret] if secret else [])
 
-    def pause():
-        state.save(attempt, status="paused", reason="owner_priority")
+    def pause(reason="owner_priority"):
+        state.save(attempt, status="paused", reason=reason)
         outcome = "queued" if owner_pending() else "busy"
-        log.emit("idle_deferred", status=outcome)
+        log.emit("idle_deferred", status=outcome, stage=reason)
         return outcome
+
+    target = catalog / goal.target
+    if patch_mode:
+        if resuming:
+            log.emit("idle_resumed", status="running")
+        saved = attempt.checkpoint or {}
+        try:
+            proposal = prepare_patch(root / profile.source, base, goal, profile.allowed_paths, model_factory,
+                                     saved.get("validated_diff"), log, run_id, busy, **runner_options)
+        except KeyboardInterrupt:
+            pause("interrupted")
+            return "failed"
+        except SandboxCleanupUnconfirmed:
+            state.save(attempt, status="needs_review", reason="sandbox_cleanup_unconfirmed")
+            return "failed"
+        except (PatchRejected, OSError, subprocess.SubprocessError, ValueError) as error:
+            reason = str(error) if isinstance(error, PatchRejected) else "snapshot_failed"
+            status = "needs_review" if reason == "checkpoint_invalid" else "failed"
+            state.save(attempt, status=status, reason=reason, checkpoint=None, artifacts={})
+            log.emit("idle_patch_rejected", status=reason)
+            print(f"Python-патч отклонён ({reason}).")
+            return "failed"
+        if proposal is None:
+            return pause()
+        patch, paths = proposal
+        attempt = state.save(attempt, checkpoint={**saved, "validated_diff": patch.decode("utf-8")})
+        staged_bundle = _stage_patch(catalog, patch, paths, base, run_id)
+    else:
+        staged_bundle = None
 
     def checkpoint(rule):
         nonlocal attempt
         attempt = state.save(attempt, checkpoint={"rule": rule})
 
-    if attempt.checkpoint is None:
+    if not patch_mode and attempt.checkpoint is None:
         tools = ViewTools([goal.target], {goal.target: goal.description}, checkpoint)
         result = _run_view(model_factory(), tools, log, run_id, busy, project_id=profile.id, **runner_options)
         if result.status == "yielded":
@@ -251,52 +338,45 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
             return "failed"
         attempt = state.save(attempt, checkpoint={**attempt.checkpoint, "steps": result.steps,
                                                  "tool_calls": result.tool_calls})
-    else:
+    elif not patch_mode:
         log.emit("idle_resumed", status="running")
 
-    saved = attempt.checkpoint
-    rule = saved.get("rule")
-    try:
-        valid = check_view(goal.target, rule)
-    except ValueError:
-        valid = False
-    if not valid:
-        state.save(attempt, status="needs_review", reason="checkpoint_invalid")
-        return "failed"
-    result = SimpleNamespace(steps=saved.get("steps"), tool_calls=saved.get("tool_calls"))
+    if not patch_mode:
+        saved = attempt.checkpoint
+        rule = saved.get("rule")
+        try:
+            valid = check_view(goal.target, rule)
+        except ValueError:
+            valid = False
+        if not valid:
+            state.save(attempt, status="needs_review", reason="checkpoint_invalid")
+            return "failed"
+        result = SimpleNamespace(steps=saved.get("steps"), tool_calls=saved.get("tool_calls"))
+        staged_bundle = _stage_view(catalog, goal.target, rule, run_id, result, demo)
     if busy():
         return pause()
-    target = catalog / goal.target
     try:
-        with _stage_view(catalog, goal.target, rule, run_id, result, demo) as view:
-            digest = _bundle_digest(view)
-            if saved.get("bundle_digest", digest) != digest:
-                state.save(attempt, status="needs_review", reason="artifact_mismatch")
-                return "failed"
-            artifacts = {"view": (target / "view.json").relative_to(root).as_posix(),
-                         "report": (target / "report.md").relative_to(root).as_posix()}
-            attempt = state.save(attempt, checkpoint={**saved, "bundle_digest": digest}, artifacts=artifacts)
-            with activity(runs, exclusive=True):
-                if profile.revision(root) != base:
-                    state.save(attempt, status="needs_review", reason="base_changed")
-                    return "failed"
-                if target.exists() or target.is_symlink():
-                    state.save(attempt, status="needs_review", reason="artifact_mismatch")
-                    return "failed"
-                with publish_gate(state) as allowed:
-                    if allowed:
-                        view.rename(target)
-            if not allowed:
-                return pause()
+        with staged_bundle as staged:
+            outcome, attempt = _publish_bundle(staged, target, files, state, attempt, profile, root, base,
+                                               runs, publish_gate)
+        if outcome != "published":
+            return pause() if outcome == "paused" else outcome
     except ActivityBusy:
         return pause()
+    except KeyboardInterrupt:
+        if not patch_mode:
+            raise
+        attempt = state.attempts()[goal.target]
+        pause("interrupted")
+        return "failed"
     except (OSError, ConfigError):
-        state.save(attempt, status="paused", reason="publication_io")
+        state.save(state.attempts()[goal.target], status="paused", reason="publication_io")
         log.emit("idle_deferred", status="publication_io")
         raise
     state.save(attempt, status="completed", reason=None)
     log.emit("idle_published", status="completed")
-    print(f"Добавлено представление {goal.target}. Отчёт: {target / 'report.md'}")
+    message = "Опубликован Python-патч" if patch_mode else "Добавлено представление"
+    print(f"{message} {goal.target}. Отчёт: {target / 'report.md'}")
     return "published"
 
 
@@ -407,6 +487,8 @@ def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, se
     queue = TaskQueue(root)
     service, executor = build_service(runtime) if runtime is not None else (None, None)
     profile = load_idle_profile(profile_file, demo=demo)
+    if profile.kind == "python-patch" and service is None:
+        raise ConfigError("Для Python-патча настройте ASSISTANT_DATABASE_URL.")
     catalog = root / profile.catalog
     if service is not None:
         service.store.initialize_schema()

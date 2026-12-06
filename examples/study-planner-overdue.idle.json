@@ -1,0 +1,20 @@
+{
+  "id": "study-planner-overdue",
+  "kind": "python-patch",
+  "source": ".",
+  "base_branch": "feature/idle-task-persistence",
+  "catalog": "runs/study-planner-patches",
+  "goals": {
+    "overdue": {
+      "description": "Добавь в Study Planner представление просроченных заданий. Задание просрочено, если оно открыто и его срок строго раньше выбранной даты.",
+      "acceptance": [
+        "CLI: python -m study_planner --view overdue --as-of YYYY-MM-DD. Для overdue аргумент --as-of обязателен и должен быть календарной датой.",
+        "Вчерашнее открытое задание видно, сегодняшнее, завтрашнее и завершённое вчера отсутствуют. Отсортируй по сроку и названию по возрастанию.",
+        "Сохрани прежние представления, формат строк CLI и сообщение для пустого списка."
+      ]
+    }
+  },
+  "allowed_paths": ["study_planner/__init__.py", "study_planner/__main__.py"],
+  "test_commands": [["python3", "-B", "-I", "-"]],
+  "publication": "local"
+}

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'Scenario')]
+    [ValidateSet('Prepare', 'Scenario', 'PatchFixture')]
     [string]$Mode = 'Scenario',
+    [string]$Python = '',
     [string]$EnvFile = '',
     [string]$Owner = 'manual-check',
     [switch]$Fixture,
@@ -16,7 +17,7 @@ $image = 'pgvector/pgvector:0.8.7-pg17-bookworm'
 $label = 'local.ai-agent.purpose=postgres-integration'
 $evidenceParent = Join-Path $Repo 'runs/study-planner-e2e'
 $log = Join-Path $evidenceParent 'postgres-prepare.log'
-$python = Join-Path $Repo '.venv\Scripts\python.exe'
+$python = if ($Python) { (Resolve-Path -LiteralPath $Python).Path } else { Join-Path $Repo '.venv\Scripts\python.exe' }
 
 function Invoke-Checked([string]$Command, [string[]]$Arguments) {
     & $Command @Arguments
@@ -37,6 +38,12 @@ if ($Mode -eq 'Scenario') {
         $EnvFile = (Resolve-Path -LiteralPath $EnvFile -ErrorAction Stop).Path
     }
     $log = Join-Path $evidenceParent 'idle-priority.log'
+}
+if ($Mode -eq 'PatchFixture') {
+    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+        throw 'Run -Mode Prepare first or pass the path to a Python with the postgres extra.'
+    }
+    $log = Join-Path $evidenceParent 'overdue-fixture.log'
 }
 [System.IO.Directory]::CreateDirectory($evidenceParent) | Out-Null
 Start-Transcript -LiteralPath $log -Append | Out-Null
@@ -106,6 +113,9 @@ try {
         Invoke-Checked $python @('-m', 'pip', 'check')
         Invoke-Checked $python @('-m', 'assistant_lab.application_cli', 'db-init')
         Write-Host 'Test PostgreSQL and Python dependencies are ready.'
+    } elseif ($Mode -eq 'PatchFixture') {
+        Invoke-Checked $python @((Join-Path $PSScriptRoot 'probe_overdue_patch.py'), '--owner', $Owner,
+            '--evidence-parent', $evidenceParent)
     } else {
         $scenarioArgs = @((Join-Path $PSScriptRoot 'probe_idle_priority.py'), '--owner', $Owner,
             '--evidence-parent', $evidenceParent)

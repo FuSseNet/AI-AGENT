@@ -12,6 +12,11 @@ from study_planner.roadmap import BACKLOG
 from .config import ConfigError
 
 
+PATCH_TARGET = "overdue"
+PATCH_PATHS = ("study_planner/__init__.py", "study_planner/__main__.py")
+PATCH_TEST = ("python3", "-B", "-I", "-")
+
+
 @dataclass(frozen=True)
 class IdleGoal:
     target: str
@@ -29,9 +34,12 @@ class IdleProfile:
     allowed_paths: tuple[str, ...]
     test_commands: tuple[tuple[str, ...], ...]
     publication: str
+    kind: str = "view"
 
     def identity(self, root: Path) -> str:
         settings = {"root": str(root.resolve()), "profile": asdict(self)}
+        if self.kind == "view":
+            settings["profile"].pop("kind")
         return sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
     def revision(self, root: Path) -> str:
@@ -45,7 +53,7 @@ class IdleProfile:
             if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
                 raise ConfigError("Некорректный базовый коммит фонового проекта.")
             return commit
-        if self.source != "." or not source.is_dir():
+        if self.kind == "python-patch" or self.source != "." or not source.is_dir():
             raise ConfigError("Источник фонового проекта должен быть локальным Git-репозиторием.")
         # A packaged installation or demo need not be a Git checkout.
         planner = Path(__file__).resolve().parent.parent / "study_planner"
@@ -82,6 +90,7 @@ def load_idle_profile(file: Path | None, *, demo: bool) -> IdleProfile:
                            "local")
     try:
         data = json.loads(file.read_text(encoding="utf-8-sig"))
+        kind = data.get("kind", "view")
         project = data["id"]
         branch = data["base_branch"]
         if (not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", project) or
@@ -91,17 +100,24 @@ def load_idle_profile(file: Path | None, *, demo: bool) -> IdleProfile:
         source = _relative(data["source"], root=True)
         catalog = _relative(data["catalog"])
         paths = tuple(_relative(path) for path in _strings(data["allowed_paths"]))
-        if not any(PurePosixPath(catalog).is_relative_to(path) for path in paths):
+        if kind == "view" and not any(PurePosixPath(catalog).is_relative_to(path) for path in paths):
             raise ValueError
         raw_goals = data["goals"]
-        if not isinstance(raw_goals, dict) or not raw_goals or not raw_goals.keys() <= BACKLOG.keys():
+        if not isinstance(raw_goals, dict) or not raw_goals:
             raise ValueError
         goals = tuple(IdleGoal(target, _strings([goal["description"]])[0], _strings(goal["acceptance"]))
                       for target, goal in raw_goals.items())
         commands = data["test_commands"]
         if not isinstance(commands, list) or not commands:
             raise ValueError
+        commands = tuple(_strings(command) for command in commands)
+        if kind == "python-patch":
+            if (set(raw_goals) != {PATCH_TARGET} or not set(paths) <= set(PATCH_PATHS)
+                    or commands != (PATCH_TEST,) or not catalog.startswith("runs/")):
+                raise ValueError
+        elif kind != "view" or not raw_goals.keys() <= BACKLOG.keys():
+            raise ValueError
         return IdleProfile(project, source, branch, catalog, goals, paths,
-                           tuple(_strings(command) for command in commands), "local")
-    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+                           commands, "local", kind)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, AttributeError):
         raise ConfigError("Некорректный профиль фонового проекта.") from None

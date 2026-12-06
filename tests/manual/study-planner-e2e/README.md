@@ -184,3 +184,50 @@ try {
 ```
 
 Документация проекта — `docs/LOCAL_SETUP.md`, `docs/PET_PROJECT.md` и `docs/SANDBOX.md`. Справка по продуктам — [Unsloth](https://www.unsloth.ai/) и [Docker Compose](https://docs.docker.com/reference/cli/docker/compose/up/).
+
+## Этап 2. Проверить Python-патч для overdue
+
+Соберите локальный образ `assistant-lab-sandbox:1` по команде выше. Отдельный сценарий с
+фиксированным ответом модели запускает worker, применяет предложенный diff в снимке Git-коммита
+и проверяет публикацию в тестовом каталоге после возврата Docker. Тест использует
+хранилище попыток в памяти. Сценарии отказа проверяют статус попытки и отсутствие файлов.
+
+```powershell
+$previousSandboxTests = [Environment]::GetEnvironmentVariable('ASSISTANT_SANDBOX_DOCKER_TESTS', 'Process')
+try {
+    $env:ASSISTANT_SANDBOX_DOCKER_TESTS = '1'
+    & $python -m unittest discover -s tests -p test_idle_patch.py -v
+} finally {
+    [Environment]::SetEnvironmentVariable('ASSISTANT_SANDBOX_DOCKER_TESTS', $previousSandboxTests, 'Process')
+}
+```
+
+Для запуска с живой моделью используйте настроенный профиль LiteLLM и PostgreSQL из шагов 2–4.
+Откройте чистую копию ветки с изменениями этапа 2 и запустите worker у отдельного тестового владельца.
+
+```powershell
+& $python -m assistant_lab --idle --idle-profile examples/study-planner-overdue.idle.json `
+    --env-file $gatewayProfile --owner 'stage2-overdue'
+& $python -m assistant_lab.application_cli --env-file $gatewayProfile --owner 'stage2-overdue' dashboard
+```
+
+Ожидаются статус `completed`, события `idle_patch_paths_checked`, `idle_patch_tests_passed` и
+`idle_published`, а также пара файлов `change.patch` и `report.md` в
+`runs/study-planner-patches/overdue/`. Отчёт содержит базовый SHA. Чтобы открыть представление,
+примените проверенный diff в отдельной копии на этом коммите и запустите
+`python -m study_planner --view overdue --as-of 2026-03-01`.
+
+При отказе модели или нарушении списка путей ожидается `failed`. Прерывание до тестов
+оставляет `paused`, и worker повторяет подготовку в той же попытке при следующем запуске.
+Во всех трёх случаях каталог опубликованного комплекта отсутствует.
+
+Чтобы оставить проверенный Fixture-патч, HTML dashboard и запись в тестовом PostgreSQL,
+используйте тот же контейнер базы, что и на этапе 1.
+
+```powershell
+& $runner -Mode PatchFixture -Repo $repo -Python $python -Owner 'stage2-fixture'
+```
+
+Этот прогон использует фактический HEAD текущей копии. В каталоге из строки
+`Evidence directory` сохраняются `dashboard.html` и комплект `patches/overdue/`.
+В режиме Fixture ответ модели задан тестом, а Docker и PostgreSQL используются напрямую.

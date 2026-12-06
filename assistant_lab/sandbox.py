@@ -696,7 +696,8 @@ class DockerSandbox:
                                "Соберите образ вручную; автозагрузка и host fallback запрещены.")
         return parts[0]
 
-    def _execute(self, command: list[str], data: bytes = b"") -> CommandResult:
+    def execute(self, command: list[str], data: bytes = b"") -> CommandResult:
+        """Run an argv and stdin supplied by the controller, inside Docker."""
         checkpoint()
         with self.manager.locked(self.task_id) as snapshot:
             return self._run_container(snapshot, command, data)
@@ -791,12 +792,12 @@ class DockerSandbox:
             argv = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
         else:
             raise SandboxError("Поддерживаются только bash и pwsh.")
-        result = self._execute(argv)
+        result = self.execute(argv)
         return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
                 **asdict(result)}
 
     def git_command(self, arguments: list[str]) -> dict:
-        result = self._execute(["git", "--no-pager", "--literal-pathspecs", *arguments])
+        result = self.execute(["git", "--no-pager", "--literal-pathspecs", *arguments])
         return {"ok": result.exit_code == 0 and not (result.timed_out or result.output_limited or result.canceled),
                 **asdict(result)}
 
@@ -806,7 +807,7 @@ class DockerSandbox:
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(payload) > 128 * 1024:
             raise SandboxError("Слишком большой запрос файлового инструмента.")
-        result = self._execute(["python3", "-I", "-c", worker], payload)
+        result = self.execute(["python3", "-I", "-c", worker], payload)
         if result.timed_out or result.canceled or result.output_limited or result.exit_code != 0:
             return {"ok": False, "error": "container_operation_failed",
                     "timed_out": result.timed_out, "canceled": result.canceled,
