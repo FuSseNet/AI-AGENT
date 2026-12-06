@@ -107,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="Также старые running без lease; сначала остановите прежние worker")
     dashboard = sub.add_parser("dashboard", help="Вывести HTML снимок метаданных в stdout")
     dashboard.add_argument("--limit", type=int, default=100)
+    summary = sub.add_parser("idle-summary", help="вывести Markdown-сводку завершённых фоновых задач")
+    summary.add_argument("--project", help="ID фонового профиля. По умолчанию выводятся все профили владельца.")
     args = parser.parse_args(argv)
     try:
         if args.action == "worker" and not args.smoke:
@@ -116,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             values = load_env(args.env_file or args.root / "deploy" / "assistant.env")
             store = PostgresStore(values.get("ASSISTANT_DATABASE_URL", ""))
+            if args.action == "idle-summary":
+                from .idle_summary import render_idle_summary
+                print(render_idle_summary(store.idle_results(args.owner, args.project)))
+                return 0
             service = AssistantService(store)
         if args.action == "db-init":
             store.initialize_schema()

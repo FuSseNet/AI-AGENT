@@ -146,5 +146,45 @@ class WorkerCommandTests(unittest.TestCase):
         executor.tracing.force_flush.assert_called_once_with()
 
 
+class IdleSummaryCommandTests(unittest.TestCase):
+    def test_multiple_profiles_repeat_and_empty_without_model(self):
+        completed_at = datetime(2026, 12, 6, 15, 52, tzinfo=timezone.utc)
+        rows = [
+            {"project": "profile-a", "target": "upcoming", "goal": "<Проверить> сроки",
+             "attempt": 2, "run_id": "view-run", "base_commit": "view-base", "updated_at": completed_at,
+             "artifacts": {"report": "views/upcoming/report.md", "view": "views/upcoming/view.json"}},
+            {"project": "profile-b", "target": "overdue", "goal": "Проверить патч",
+             "attempt": 1, "run_id": "patch-run", "base_commit": "patch-base", "updated_at": completed_at,
+             "artifacts": {"report": "patches/overdue/report.md", "patch": "patches/overdue/change.patch"}},
+        ]
+        store = Mock()
+        store.idle_results.side_effect = [rows, rows, rows[1:], []]
+
+        def invoke(*options):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(["--owner", "owner-a", "idle-summary", *options]), 0)
+            return out.getvalue()
+
+        with patch("assistant_lab.application_cli.PostgresStore", return_value=store), \
+                patch("assistant_lab.application_cli.load_env", return_value={}), \
+                patch("assistant_lab.application_cli.build_service") as build:
+            report = invoke()
+            self.assertEqual(report, invoke())
+            filtered = invoke("--project", "profile-b")
+            empty = invoke("--project", "missing")
+
+        for expected in ("## profile-a", "## profile-b", "Попытка: 2", "view-run", "patch-base",
+                         "views/upcoming/view.json", "patches/overdue/change.patch", "Завершено задач: 2"):
+            self.assertIn(expected, report)
+        self.assertIn(r"\<Проверить\>", report)
+        self.assertNotIn("profile-a", filtered)
+        self.assertIn("profile-b", filtered)
+        self.assertIn("Завершённых фоновых задач по выбранным параметрам нет.", empty)
+        self.assertEqual([call.args for call in store.idle_results.call_args_list],
+                         [("owner-a", None), ("owner-a", None), ("owner-a", "profile-b"), ("owner-a", "missing")])
+        build.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

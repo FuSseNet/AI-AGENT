@@ -104,6 +104,29 @@ class PostgresIntegrationTests(unittest.TestCase):
                 # Identifiers here are literal constants, never user input.
                 conn.execute(f"DELETE FROM assistant_lab.{table} WHERE owner_id=%s", (self.owner,))
 
+    def test_idle_results_reads_only_current_completed_attempts_for_owner_and_project(self):
+        with self.store.idle_project(self.owner, "profile-a") as state:
+            view = state.start("upcoming", "View", [], "view-base", "profile-a", uuid4().hex)
+            state.save(view, status="completed", artifacts={"view": "views/upcoming/view.json"})
+            old = state.start("completed", "Old result", [], "old-base", "profile-a", uuid4().hex)
+            state.save(old, status="completed")
+            newest = state.start("completed", "Retry", [], "new-base", "profile-a", uuid4().hex)
+            state.save(newest, status="paused", reason="owner_priority")
+        with self.store.idle_project(self.owner, "profile-b") as state:
+            patch = state.start("overdue", "Patch", [], "patch-base", "profile-b", uuid4().hex)
+            state.save(patch, status="completed", artifacts={"patch": "patches/overdue/change.patch"})
+            failed = state.start("other", "Failed", [], "patch-base", "profile-b", uuid4().hex)
+            state.save(failed, status="failed")
+
+        rows = self.store.idle_results(self.owner)
+        self.assertEqual([(row["project"], row["target"], row["run_id"]) for row in rows],
+                         [("profile-a", "upcoming", view.run_id), ("profile-b", "overdue", patch.run_id)])
+        self.assertEqual(rows[1]["artifacts"], {"patch": "patches/overdue/change.patch"})
+        self.assertEqual(rows, self.store.idle_results(self.owner))
+        self.assertEqual(rows[1:], self.store.idle_results(self.owner, "profile-b"))
+        self.assertEqual([], self.store.idle_results(self.owner, "missing"))
+        self.assertEqual([], self.store.idle_results("other-" + self.owner))
+
     def test_idle_task_and_attempt_history_survive_reconnection(self):
         other = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
         conversation = self.store.create_conversation(self.owner)

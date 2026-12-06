@@ -836,6 +836,22 @@ class PostgresStore:
                 raise StorageError("Отменить можно только свою задачу в состоянии queued.")
             return _task(row)
 
+    def idle_results(self, owner_id: str, project: str | None = None) -> list[dict]:
+        """Return the current completed attempt for each selected background task."""
+        owner_id = _owner(owner_id)
+        if project is not None:
+            project = checked_text(project, "project", 64)
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT t.project,t.target,t.goal,a.attempt,a.run_id,a.base_commit,
+                       a.updated_at,a.artifacts
+                FROM assistant_lab.idle_tasks t JOIN assistant_lab.idle_attempts a
+                    ON a.task_id=t.id AND a.attempt=t.current_attempt
+                WHERE t.owner_id=%s AND a.status='completed'
+                    AND (%s::text IS NULL OR t.project=%s)
+                ORDER BY t.project,a.updated_at DESC,t.target,t.id
+                """, (owner_id, project, project)).fetchall()
+
     def dashboard(self, owner_id: str, limit: int = 100) -> list[dict]:
         owner_id = _owner(owner_id)
         if type(limit) is not int or not 1 <= limit <= 1000:
