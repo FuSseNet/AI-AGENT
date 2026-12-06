@@ -11,26 +11,30 @@ from .config import local_base_url
 from .telemetry import inject_headers
 
 
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
 class ModelError(RuntimeError):
     """Безопасное сообщение об ошибке без тела HTTP-ответа и ключей."""
 
 
 class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise ModelError("API вернул перенаправление. Укажите конечный локальный адрес.")
+        raise ModelError("API вернул перенаправление. Укажите конечный адрес.")
 
 
 class LocalChatModel:
     def __init__(self, base_url: str, model: str, api_key: str = "",
-                 timeout: int = 60, max_tokens: int = 2048):
-        self.base_url = local_base_url(base_url)
+                 timeout: int = 60, max_tokens: int = 2048, *, allow_openrouter: bool = False):
+        self.openrouter = allow_openrouter and base_url.strip().rstrip("/") == OPENROUTER_BASE_URL
+        self.base_url = OPENROUTER_BASE_URL if self.openrouter else local_base_url(base_url)
         self.model = model
         self.api_key = api_key
         if not 1 <= timeout <= 600 or not 1 <= max_tokens <= 16_384:
             raise ValueError("Недопустимый timeout или max_tokens.")
         self.timeout = timeout
         self.max_tokens = max_tokens
-        # Локальные запросы не должны проходить через системный прокси.
+        # Send Bearer credentials only to the explicitly configured endpoint.
         self._opener = build_opener(ProxyHandler({}), _NoRedirects())
 
     def _request(self, endpoint: str, payload: dict | None = None) -> dict:
@@ -56,11 +60,15 @@ class LocalChatModel:
                 404: "Проверьте базовый адрес /v1 и имя модели.",
                 429: "Сервер занят или ограничил количество запросов.",
             }
-            raise ModelError(f"Локальный API вернул HTTP {status}. "
+            api = "OpenRouter" if self.openrouter else "Локальный API"
+            raise ModelError(f"{api} вернул HTTP {status}. "
                              + hints.get(status, "Проверьте состояние сервера.")) from None
         except (TimeoutError, socket.timeout):
-            raise ModelError("Истекло время ожидания локальной модели.") from None
+            api = "OpenRouter" if self.openrouter else "локальной модели"
+            raise ModelError(f"Истекло время ожидания {api}.") from None
         except (URLError, OSError):
+            if self.openrouter:
+                raise ModelError("Не удалось подключиться к OpenRouter. Проверьте доступ к openrouter.ai:443.") from None
             raise ModelError("Не удалось подключиться к локальной модели. "
                              "Запустите API в Unsloth и проверьте адрес и порт.") from None
         if len(raw) > 524_288:

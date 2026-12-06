@@ -72,6 +72,12 @@ class TelegramReports(unittest.IsolatedAsyncioTestCase):
     def clean(self):
         self.query("DELETE FROM assistant_lab.tg_owner WHERE owner_id=%s", self.owner)
         self.query("DELETE FROM assistant_lab.idle_tasks WHERE owner_id IN (%s,%s)", self.owner, self.other_owner)
+        self.query("DELETE FROM assistant_lab.idle_growth_scans WHERE owner_id IN (%s,%s)", self.owner, self.other_owner)
+        self.query("DELETE FROM assistant_lab.tg_delivery WHERE owner_id=%s", self.owner)
+        self.query("DELETE FROM assistant_lab.tg_topics WHERE owner_id=%s", self.owner)
+        self.query("DELETE FROM assistant_lab.messages WHERE owner_id=%s", self.owner)
+        self.query("DELETE FROM assistant_lab.tasks WHERE owner_id=%s", self.owner)
+        self.query("DELETE FROM assistant_lab.conversations WHERE owner_id=%s", self.owner)
 
     def complete(self, profile, target, *, owner=None):
         with self.store.idle_project(owner or self.owner, profile) as state:
@@ -127,6 +133,10 @@ class TelegramReports(unittest.IsolatedAsyncioTestCase):
             self.assertIn(expected, first_body)
         self.assertNotIn("excluded", first_body)
         self.check_due()
+        self.assertTrue(await self.run_delivery())
+        heartbeat = self.bot.send_message.call_args.args[1]
+        self.assertIn("За этот интервал новых завершённых результатов нет.", heartbeat)
+        self.assertNotIn(first, heartbeat)
         self.assertFalse(await self.run_delivery())
 
         third = self.complete("profile-a", "upcoming")
@@ -138,9 +148,65 @@ class TelegramReports(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(first, next_body)
         self.assertNotIn(second, next_body)
         self.bot.create_forum_topic.assert_awaited_once_with(12, "Отчёты")
-        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertEqual(self.bot.send_message.await_count, 3)
         self.assertTrue(all(call.kwargs["message_thread_id"] == 42 for call in self.bot.send_message.await_args_list))
-        self.assertEqual(self.deliveries(), [{"state": "sent", "message_id": 51}] * 2)
+        self.assertEqual(self.deliveries(), [{"state": "sent", "message_id": 51}] * 3)
+
+    async def test_report_during_long_attempt_and_after_owner_pause(self):
+        self.link()
+        with self.store.idle_project(self.owner, "profile-a") as state:
+            attempt = state.start("upcoming", "Показать ближайшие задания", [], "base", "profile", uuid4().hex)
+            self.assertTrue(await self.run_delivery())
+            self.assertTrue(await self.run_delivery())
+            for tick in range(2):
+                if tick:
+                    self.check_due()
+                    self.assertTrue(await self.run_delivery())
+                body = self.bot.send_message.call_args.args[1]
+                self.assertIn("profile-a/upcoming — В работе. Цель: Показать ближайшие задания", body)
+                self.assertIn("За этот интервал новых завершённых результатов нет.", body)
+                self.assertFalse(await self.run_delivery())
+
+            state.save(attempt, status="paused", reason="owner_priority")
+            self.check_due()
+            self.assertTrue(await self.run_delivery())
+            body = self.bot.send_message.call_args.args[1]
+            self.assertEqual(body.count("Пауза (приоритет поручений владельца)"), 1)
+            state.save(attempt, status="running", reason=None)
+            state.save(attempt, status="paused", reason="publication_io")
+            state.save(attempt, status="completed", reason=None, artifacts={"report": "published/report.md"})
+            state.start("upcoming", "Обновить ближайшие задания", [], "new-base", "profile", uuid4().hex)
+
+        self.check_due()
+        self.assertTrue(await self.run_delivery())
+        body = self.bot.send_message.call_args.args[1]
+        for expected in ("Паузы и ошибки за интервал", "ошибка записи при публикации", attempt.run_id,
+                         "published/report.md", "Обновить ближайшие задания"):
+            self.assertIn(expected, body)
+        self.assertFalse(await self.run_delivery())
+
+    async def test_growth_search_and_saved_errors_without_new_result(self):
+        self.link()
+        with self.store.idle_project(self.other_owner, "private") as state:
+            state.begin_growth_scan("base", "other-search")
+        with self.store.idle_project(self.owner, "profile-a") as state:
+            state.begin_growth_scan("base", "search")
+            self.assertTrue(await self.run_delivery())
+            self.assertTrue(await self.run_delivery())
+            body = self.bot.send_message.call_args.args[1]
+            self.assertIn("profile-a — поиск новых задач: идёт анализ проекта", body)
+            self.assertNotIn("private", body)
+            state.finish_growth_scan("search", "failed")
+            attempt = state.start("upcoming", "Показать ближайшие задания", [], "base", "profile", uuid4().hex)
+            state.save(attempt, status="failed", reason="tests_failed")
+
+        conversation = self.store.create_conversation(self.owner)
+        self.store.submit_task(self.owner, conversation.id, "Проверить приоритет")
+        self.check_due()
+        self.assertTrue(await self.run_delivery())
+        body = self.bot.send_message.call_args.args[1]
+        for expected in ("ошибка анализа", "Ошибка (tests_failed)", "Поручение владельца имеет приоритет"):
+            self.assertIn(expected, body)
 
     async def test_definitive_temporary_failures_retry_same_report(self):
         from aiohttp import ClientConnectorError
@@ -186,11 +252,16 @@ class TelegramReports(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.run_delivery()
         self.assertEqual(self.deliveries(), [{"state": "sending", "message_id": None}])
-        self.check_due()
         self.assertFalse(await self.run_delivery())
         self.assertEqual(self.deliveries(), [{"state": "unknown", "message_id": None}])
         self.bot.send_message.assert_awaited_once()
         self.bot.create_forum_topic.assert_awaited_once()
+        self.bot.send_message.side_effect = None
+        self.check_due()
+        self.assertTrue(await self.run_delivery())
+        self.assertNotIn("Завершено задач:", self.bot.send_message.call_args.args[1])
+        self.assertEqual(self.deliveries(), [{"state": "unknown", "message_id": None},
+                                             {"state": "sent", "message_id": 51}])
 
 
 @unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")

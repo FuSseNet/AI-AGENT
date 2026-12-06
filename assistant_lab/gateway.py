@@ -1,13 +1,14 @@
 """One model boundary for generation, planning, compaction and embeddings.
 
-No provider fallback. The operator configures a local LiteLLM endpoint and a
-scoped key. A task owns one Budget shared by every stage and model purpose.
+The operator configures a local LiteLLM endpoint or the OpenRouter API.
+A task owns one budget shared by every stage and model purpose.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 import math
+import re
 import threading
 from time import monotonic
 from typing import Callable
@@ -131,12 +132,22 @@ class GatewayClient(LocalChatModel):
                  budget: TaskBudget | None = None, task_id: str | None = None,
                  recorder: Callable[[dict], None] | None = None):
         if not api_key or any(c in api_key for c in "\r\n"):
-            raise ConfigError("Нужен scoped ASSISTANT_API_KEY шлюза. Выполните provision-key.")
-        super().__init__(base_url, model, api_key, timeout, max_tokens)
+            raise ConfigError("Укажите ASSISTANT_API_KEY для выбранного API.")
+        super().__init__(base_url, model, api_key, timeout, max_tokens, allow_openrouter=True)
+        if self.openrouter and not re.fullmatch(r"[\w-]+/[\w-][\w.:-]*", model, re.ASCII):
+            raise ConfigError("Для OpenRouter укажите точный ASSISTANT_MODEL в формате провайдер/модель.")
         self.budget = budget or TaskBudget()
         self.task_id = task_id or uuid4().hex
         self.recorder = recorder
         self.last_result: ModelResult | None = None
+
+    def list_models(self) -> list[str]:
+        if not self.openrouter:
+            return super().list_models()
+        data = self._request(f"/models/{self.model}/endpoints").get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("endpoints"), list):
+            raise ModelError("OpenRouter не вернул список маршрутов для выбранной модели.")
+        return [self.model] if data["endpoints"] else []
 
     def _invoke(self, endpoint: str, payload: dict, purpose: str, reserve: int) -> tuple[dict, str, int]:
         checkpoint()
@@ -144,7 +155,8 @@ class GatewayClient(LocalChatModel):
         request_id = uuid4().hex
         set_current_attributes(request_id=request_id)
         payload = dict(payload)
-        payload["metadata"] = {"task_id": self.task_id, "purpose": purpose, "request_id": request_id}
+        if not self.openrouter:
+            payload["metadata"] = {"task_id": self.task_id, "purpose": purpose, "request_id": request_id}
         start = monotonic()
         usage = None
         status = "failed"
@@ -193,6 +205,8 @@ class GatewayClient(LocalChatModel):
         payload = {"model": self.model, "messages": messages, "max_tokens": output_limit, "stream": False}
         if tools:
             payload.update(tools=tools, tool_choice="auto")
+            if self.openrouter:
+                payload["provider"] = {"require_parameters": True}
         data, identifier, duration = self._invoke(
             "/chat/completions", payload, purpose, estimate_tokens({"messages": messages, "tools": tools}) + output_limit)
         choices = data.get("choices")

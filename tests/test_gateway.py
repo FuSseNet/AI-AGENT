@@ -1,4 +1,5 @@
 from copy import deepcopy
+from io import BytesIO
 import json
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,28 @@ class GatewayTests(unittest.TestCase):
         for key in ("", "key\nheader"):
             with self.subTest(key=repr(key)), self.assertRaises(ConfigError):
                 GatewayClient("http://127.0.0.1:4000/v1", "model", key)
+
+    def test_openrouter_sends_https_with_native_tools_and_no_internal_metadata(self):
+        client = GatewayClient("https://openrouter.ai/api/v1/", "example/model:free", "test-key")
+        message = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "probe", "arguments": "{}"}}]}
+        response = chat(usage(), message, "tool_calls")
+        tools = [{"type": "function", "function": {"name": "probe"}}]
+        with patch.object(client._opener, "open", return_value=BytesIO(json.dumps(response).encode())) as send:
+            self.assertEqual(client.complete(MESSAGES, tools), message)
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["tools"], tools)
+        self.assertEqual(payload["provider"], {"require_parameters": True})
+        self.assertNotIn("metadata", payload)
+        with patch.object(client, "_request", return_value={"data": {"endpoints": [{}]}}) as get:
+            self.assertEqual(client.list_models(), ["example/model:free"])
+            get.assert_called_once_with("/models/example/model:free/endpoints")
+        with self.assertRaises(ConfigError):
+            GatewayClient("https://openrouter.ai.example.com/api/v1", "example/model", "test-key")
 
     def test_native_tool_calls_preserved_without_flattening(self):
         message = {"role": "assistant", "content": None, "tool_calls": [

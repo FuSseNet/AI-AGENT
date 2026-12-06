@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS assistant_lab.tg_report_channels (
         CHECK(topic_state IN ('pending','creating','ready','failed','unknown')),
     CHECK((topic_state='ready')=(thread_id IS NOT NULL))
 );
+ALTER TABLE assistant_lab.tg_report_channels ADD COLUMN IF NOT EXISTS last_check_at timestamptz;
 CREATE TABLE IF NOT EXISTS assistant_lab.tg_reported_attempts (
     owner_id text NOT NULL REFERENCES assistant_lab.tg_report_channels(owner_id) ON DELETE CASCADE,
     run_id text NOT NULL,

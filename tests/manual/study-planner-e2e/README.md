@@ -1,5 +1,82 @@
 # Проверка фонового режима Study Planner на Windows
 
+## Живая приёмка с OpenRouter
+
+Для этого прогона модель вызывается напрямую по HTTPS. Python использует
+`urllib.request` из стандартной библиотеки, а предварительная проверка ниже —
+встроенный `fetch` в Node.js 18+. PostgreSQL и Docker sandbox используются
+по-прежнему. Шаги запуска Unsloth и LiteLLM из основного сценария пропустите.
+
+Откройте PowerShell 7 в рабочей копии. Запустите Docker Desktop в режиме Linux
+containers, подготовьте PostgreSQL по шагу 2 и соберите sandbox по разделу
+«Отдельно». Установите Telegram extra в то же окружение Python.
+
+```powershell
+$repo = (Get-Location).Path
+$runner = Join-Path $repo 'tests/manual/study-planner-e2e/verify-postgres.ps1'
+& $runner -Mode Prepare -Repo $repo
+$python = Join-Path $repo '.venv/Scripts/python.exe'
+& $python -m pip install -e '.[telegram]'
+
+$env:ASSISTANT_MODEL = Read-Host 'ID модели OpenRouter с поддержкой tool calling'
+$env:ASSISTANT_API_KEY = Read-Host 'Ключ OpenRouter' -MaskInput
+$env:ASSISTANT_GATEWAY_URL = 'https://openrouter.ai/api/v1'
+$env:ASSISTANT_MAX_TOKENS = '4096'
+node tests/manual/study-planner-e2e/check-openrouter.mjs
+if ($LASTEXITCODE -ne 0) { throw 'Проверка вызова инструмента через OpenRouter не прошла.' }
+
+# Для Scenario требуется путь к env-файлу. Настройки модели уже в текущем PowerShell.
+& $runner -Mode Scenario -Repo $repo -Python $python -EnvFile .env.example -Owner 'openrouter-priority'
+```
+
+Для общего прогона запустите worker и Telegram polling с одним отдельным
+владельцем и `ASSISTANT_DATABASE_URL` тестового PostgreSQL. В примерах ниже
+используется контейнер `ai-agent-test-pg`, созданный в `Prepare`. Выполните блок
+в обоих терминалах и задайте то же имя владельца. Токен бота останется в процессе
+polling, ключ OpenRouter нужен в терминале worker.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+$owner = 'openrouter-release-check'
+$dbPassword = docker exec ai-agent-test-pg printenv POSTGRES_PASSWORD
+if ($LASTEXITCODE -ne 0 -or $dbPassword -cnotmatch '^[a-f0-9]{32}$') { throw 'Тестовая БД недоступна.' }
+$env:ASSISTANT_DATABASE_URL = "postgresql://assistant_test:${dbPassword}@127.0.0.1:55432/assistant_test"
+Remove-Variable dbPassword
+```
+
+В терминале polling заполните `ASSISTANT_TELEGRAM_TOKEN` через
+`Read-Host 'Токен тестового бота' -MaskInput`. Для нового владельца и тестового
+бота выполните `pair`, затем `poll`, откройте ссылку и нажмите Start. Бот должен
+поддерживать темы в личном чате.
+
+```powershell
+$env:ASSISTANT_TELEGRAM_TOKEN = Read-Host 'Токен тестового бота' -MaskInput
+& $python -m assistant_lab.channels.telegram --owner $owner pair
+& $python -m assistant_lab.channels.telegram --owner $owner poll
+```
+
+В терминале с настройками OpenRouter запустите профиль патча с отдельным
+каталогом публикации. Используйте свежие имя владельца и каталог для нового
+прогона, а при проверке перезапуска повторите с теми же значениями.
+
+```powershell
+$profile = Get-Content examples/study-planner-overdue.idle.json -Raw | ConvertFrom-Json
+$profile.catalog = "runs/$owner/patches"
+$profilePath = "runs/$owner.idle.json"
+$profile | ConvertTo-Json -Depth 9 | Set-Content -Encoding utf8 -LiteralPath $profilePath
+& $python -m assistant_lab --idle --idle-profile $profilePath --idle-interval 30 --owner $owner
+```
+
+Проверьте на одной связке выполняемую цель и отчёт без нового результата,
+обработку поручения владельца, проверку `overdue` в Docker, анализ проекта после
+`overdue` и выполнение найденной цели. Для проверки расписания дождитесь двух
+отчётов с интервалом десять минут. Перезапустите polling и проверьте, что тема
+и уже отправленные результаты не дублируются. Сохраните ID и время сообщений,
+JSONL, dashboard и комплект `patches/overdue/`. Публикуйте только прошедший
+Docker проверку `change.patch` из этого прогона, в отдельные ветки и draft PR
+репозитория `FuSseNet/agent-repo`. В открытом тестовом PR № 1 сравните SHA и diff
+с новым результатом перед повторным использованием. Секреты остаются локально.
+
 Сценарий проверяет сохранение фоновой попытки в ветке `feature/idle-task-persistence`. Worker готовит представление `upcoming` для Study Planner. Перед публикацией Textual TUI отправляет поручение в PostgreSQL. Worker уступает ему приоритет, выполняет поручение и завершает процесс. Следующий процесс возобновляет сохранённую попытку и публикует представление.
 
 ## Что понадобится
