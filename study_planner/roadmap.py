@@ -21,9 +21,11 @@ BACKLOG = {
 }
 
 
-def check_view(name: str, rule: dict) -> bool:
+def check_view(name: str, rule: dict, *, expected=None) -> bool:
+    if expected is None:
+        expected = BACKLOG[name][1]
     for tasks in (CHECK_TASKS, list(reversed(CHECK_TASKS))):
         actual = apply_view(tasks, rule)
-        if [task["title"] for task in actual] != list(BACKLOG[name][1]):
+        if tuple(task["title"] for task in actual) != expected:
             return False
     return not apply_view([], rule)

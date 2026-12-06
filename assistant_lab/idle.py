@@ -19,8 +19,9 @@ from .activity import ActivityBusy, activity, check_regular_file, ensure_directo
 from .agent import AgentRunner, SYSTEM_PROMPT
 from .config import ConfigError
 from .events import EventLog
+from .idle_growth import analyze_growth
 from .idle_patch import PatchRejected, prepare_patch
-from .idle_profile import load_idle_profile
+from .idle_profile import GrowthGoal, load_idle_profile
 from .owner import prepare_context, run_assignment
 from .providers import DemoModel
 from .runtime import build_service
@@ -30,10 +31,11 @@ from .task_queue import TaskQueue
 
 
 class ViewTools:
-    def __init__(self, pending: list[str], goals=None, on_proposal=None):
+    def __init__(self, pending: list[str], goals=None, on_proposal=None, expected=None):
         self.pending = pending
         self.goals = {name: BACKLOG[name][0] for name in pending} if goals is None else goals
         self.on_proposal = on_proposal
+        self.expected = expected
         self.proposal = None
 
     @property
@@ -63,7 +65,7 @@ class ViewTools:
             return {"ok": False, "error": "Выберите одну незавершённую задачу за цикл."}
         rule = {k: v for k, v in arguments.items() if k != "name"}
         try:
-            passed = check_view(key, rule)
+            passed = check_view(key, rule, expected=self.expected)
         except ValueError as error:
             return {"ok": False, "error": str(error)}
         if not passed:
@@ -115,7 +117,7 @@ def _pending_work(catalog: Path, names=BACKLOG) -> list[str]:
 
 
 @contextmanager
-def _stage_view(catalog, name, rule, run_id, result, demo):
+def _stage_view(catalog, name, rule, run_id, result, demo, growth=None):
     # Stage both files on the same filesystem. Readers see the whole change
     # only after the directory rename. Interrupted staging isn't a finished task.
     ensure_directory(catalog)
@@ -124,15 +126,18 @@ def _stage_view(catalog, name, rule, run_id, result, demo):
         view = staging / name
         view.mkdir()
         (view / "view.json").write_text(json.dumps(rule, indent=2) + "\n", encoding="utf-8")
-        if not check_view(name, load_view(staging, name)):
+        description, expected = (growth.description, growth.expected_titles) if growth else BACKLOG[name]
+        if not check_view(name, load_view(staging, name), expected=expected):
             raise ConfigError("Сохранённое представление не прошло повторную проверку.")
-        report = (f"# Study Planner · {name}\n\n{BACKLOG[name][0]}\n\n"
+        report = (f"# Study Planner · {name}\n\n{description}\n\n"
                   f"Режим: {'сценарное демо' if demo else 'локальная модель'}.\n"
                   f"Запуск: {run_id}.\n\nПроверены прямая и обратная последовательности "
                   f"из {len(CHECK_TASKS)} учебных заданий и пустой список. "
-                  f"Ожидаемый порядок на контрольной выборке: {', '.join(BACKLOG[name][1])}.\n\n"
+                  f"Ожидаемый порядок на контрольной выборке: {', '.join(expected)}.\n\n"
                   + (f"Обращений к модели: {result.steps}. Вызовов инструментов: {result.tool_calls}.\n"
                      if result.steps is not None else "Счётчики модели доступны в журнале запуска.\n"))
+        if growth:
+            report += f"\nНаблюдение по `{growth.source_path}`. {growth.finding}\n"
         (view / "report.md").write_text(report, encoding="utf-8")
         yield view
 
@@ -177,7 +182,7 @@ def _bundle_matches(target, attempt, files):
         return False
 
 
-def _next_attempt(state, profile, catalog, base, identity, files=VIEW_FILES):
+def _next_attempt(state, profile, catalog, base, identity, files=VIEW_FILES, growth_goals=()):
     attempts = state.attempts()
     goals = {goal.target: goal for goal in profile.goals}
     new = goals.keys() - attempts.keys()
@@ -188,34 +193,42 @@ def _next_attempt(state, profile, catalog, base, identity, files=VIEW_FILES):
         pending = set(new)
     else:
         pending = set(_pending_work(catalog, new))
+    for goal in growth_goals:
+        if goal.target not in goals:
+            goals[goal.target] = goal
+            if goal.target not in attempts:
+                pending.add(goal.target)
     resumable = set()
     blocked = False
     for name, attempt in attempts.items():
         if name not in goals:
             continue
+        generated_goal = isinstance(goals[name], GrowthGoal)
+        bundle_files = VIEW_FILES if generated_goal else files
         target = catalog / name
         if attempt.status == "needs_review":
-            blocked = True
+            blocked |= not generated_goal
             continue
         reason = None
         if attempt.identity != identity:
             reason = "project_changed"
         elif attempt.status == "completed":
-            if _bundle_matches(target, attempt, files):
+            if _bundle_matches(target, attempt, bundle_files):
                 continue
             reason = "artifact_mismatch"
         elif attempt.base_commit != base:
             reason = "base_changed"
         elif target.exists() or target.is_symlink():
-            if _bundle_matches(target, attempt, files):
+            if _bundle_matches(target, attempt, bundle_files):
                 state.save(attempt, status="completed", reason=None)
                 continue
             reason = "artifact_mismatch"
         if reason is not None:
             state.save(attempt, status="needs_review", reason=reason)
-            blocked = True
+            blocked |= not generated_goal
         elif attempt.status == "failed":
-            pending.add(name)
+            if not generated_goal:
+                pending.add(name)
         else:
             resumable.add(name)
     for name, goal in goals.items():
@@ -268,17 +281,57 @@ def _stage_patch(catalog, patch, paths, base, run_id):
         yield staged
 
 
+def _discover_goal(state, profile, root, catalog, runs, base, goals, model_factory, busy, owner_pending,
+                   publish_gate, *, secret, read_budget, runner_options):
+    run_id = _run_id()
+    if not state.begin_growth_scan(base, run_id):
+        return "waiting_growth"
+    log = EventLog(runs / f"{run_id}.jsonl", secrets=[secret] if secret else [])
+    log.emit("idle_growth_started", status="running")
+    status, goal = analyze_growth(model_factory(), root, profile, base, goals, catalog, log, run_id, busy,
+                                  read_budget=read_budget, **runner_options)
+    if goal is not None:
+        try:
+            with activity(runs, exclusive=True), publish_gate(state) as allowed:
+                if allowed and profile.revision(root) == base:
+                    status = state.finish_growth_scan(run_id, status, goal)
+                else:
+                    status = "paused"
+        except ActivityBusy:
+            status = "paused"
+    if status not in {"queued", "duplicate"}:
+        state.finish_growth_scan(run_id, status)
+    log.emit("idle_growth_finished", status=status)
+    if status == "queued":
+        print(f"Добавлена фоновая задача {goal.target} для проекта {profile.id}.")
+        return "growth_queued"
+    return "queued" if owner_pending() else "waiting_growth"
+
+
 def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, owner_pending, publish_gate,
-                     *, demo, secret, runner_options):
+                     *, demo, secret, runner_options, discover, read_budget):
     base = profile.revision(root)
     identity = profile.identity(root)
-    patch_mode = profile.kind == "python-patch"
-    files = PATCH_FILES if patch_mode else VIEW_FILES
-    goal, attempt, blocked = _next_attempt(state, profile, catalog, base, identity, files)
+    profile_files = PATCH_FILES if profile.kind == "python-patch" else VIEW_FILES
+    growth_goals = state.growth_goals()
+    goal, attempt, blocked = _next_attempt(state, profile, catalog, base, identity, profile_files, growth_goals)
     if goal is None:
-        return "failed" if blocked else ("queued" if owner_pending() else "finished")
+        if blocked:
+            return "failed"
+        if not discover:
+            return "queued" if owner_pending() else "finished"
+        if busy():
+            return "queued" if owner_pending() else "busy"
+        return _discover_goal(state, profile, root, catalog, runs, base, (*profile.goals, *growth_goals),
+                              model_factory, busy, owner_pending, publish_gate, secret=secret,
+                              read_budget=read_budget, runner_options=runner_options)
     if busy():
         return "queued" if owner_pending() else "busy"
+    growth = goal if isinstance(goal, GrowthGoal) else None
+    patch_mode = profile.kind == "python-patch" and growth is None
+    files = PATCH_FILES if patch_mode else VIEW_FILES
+    expected = growth.expected_titles if growth else None
+    failure = "growth_task_failed" if growth else "failed"
     resuming = attempt is not None
     if attempt is None:
         attempt = state.start(goal.target, goal.description, goal.acceptance, base, identity, _run_id())
@@ -327,7 +380,8 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
         attempt = state.save(attempt, checkpoint={"rule": rule})
 
     if not patch_mode and attempt.checkpoint is None:
-        tools = ViewTools([goal.target], {goal.target: goal.description}, checkpoint)
+        description = "\n".join((goal.description, *goal.acceptance)) if growth else goal.description
+        tools = ViewTools([goal.target], {goal.target: description}, checkpoint, expected=expected)
         result = _run_view(model_factory(), tools, log, run_id, busy, project_id=profile.id, **runner_options)
         if result.status == "yielded":
             return pause()
@@ -335,7 +389,7 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
             reason = "missing_proposal" if result.status == "completed" else result.status
             state.save(attempt, status="failed", reason=reason, checkpoint=None)
             print(result.final_text)
-            return "failed"
+            return failure
         attempt = state.save(attempt, checkpoint={**attempt.checkpoint, "steps": result.steps,
                                                  "tool_calls": result.tool_calls})
     elif not patch_mode:
@@ -345,14 +399,14 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
         saved = attempt.checkpoint
         rule = saved.get("rule")
         try:
-            valid = check_view(goal.target, rule)
+            valid = check_view(goal.target, rule, expected=expected)
         except ValueError:
             valid = False
         if not valid:
             state.save(attempt, status="needs_review", reason="checkpoint_invalid")
-            return "failed"
+            return failure
         result = SimpleNamespace(steps=saved.get("steps"), tool_calls=saved.get("tool_calls"))
-        staged_bundle = _stage_view(catalog, goal.target, rule, run_id, result, demo)
+        staged_bundle = _stage_view(catalog, goal.target, rule, run_id, result, demo, growth)
     if busy():
         return pause()
     try:
@@ -360,7 +414,7 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
             outcome, attempt = _publish_bundle(staged, target, files, state, attempt, profile, root, base,
                                                runs, publish_gate)
         if outcome != "published":
-            return pause() if outcome == "paused" else outcome
+            return pause() if outcome == "paused" else failure
     except ActivityBusy:
         return pause()
     except KeyboardInterrupt:
@@ -381,7 +435,7 @@ def _persistent_view(state, profile, root, catalog, runs, model_factory, busy, o
 
 
 def _cycle(queue, runs, catalog, model_factory, *, profile, demo, max_steps, max_calls, read_budget, secret,
-           context_tokens, service, executor, owner_id):
+           context_tokens, service, executor, owner_id, discover):
     store = service.store if service is not None else None
 
     def postgres_busy():
@@ -439,7 +493,8 @@ def _cycle(queue, runs, catalog, model_factory, *, profile, demo, max_steps, max
             if state is None:
                 return "busy"
             return _persistent_view(state, profile, queue.root, catalog, runs, model_factory, busy, owner_pending,
-                                    publish_gate, demo=demo, secret=secret, runner_options=runner_options)
+                                    publish_gate, demo=demo, secret=secret, runner_options=runner_options,
+                                    discover=discover, read_budget=read_budget)
 
     goals = {goal.target: goal.description for goal in profile.goals}
     pending = _pending_work(catalog, goals)
@@ -498,13 +553,14 @@ def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, se
                 # Each separate assignment or pet-project cycle gets a fresh task budget.
                 outcome = _cycle(queue, runs, catalog, model_factory, profile=profile, demo=demo, max_steps=max_steps,
                                  max_calls=max_calls, read_budget=read_budget, secret=secret,
-                                 context_tokens=context_tokens, service=service, executor=executor, owner_id=owner_id)
+                                 context_tokens=context_tokens, service=service, executor=executor, owner_id=owner_id,
+                                 discover=interval is not None and not demo)
         except ActivityBusy:
             print("Автономная работа отложена: занят сеанс ассистента.")
             outcome = "busy"
-        if outcome == "queued":
+        if outcome in {"queued", "growth_queued"}:
             continue
-        if outcome == "failed" or (interval is None and outcome == "owner_failed"):
+        if outcome == "failed" or (interval is None and outcome in {"owner_failed", "growth_task_failed"}):
             return 1
         if interval is None or outcome == "finished":
             return 0

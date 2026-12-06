@@ -31,6 +31,9 @@ class MemoryAttempts:
     def attempts(self):
         return self.rows.copy()
 
+    def growth_goals(self):
+        return ()
+
     def start(self, target, goal, acceptance, base, identity, run_id):
         previous = self.rows.get(target)
         task_id = previous.task_id if previous else str(uuid4())

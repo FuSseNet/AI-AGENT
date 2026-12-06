@@ -25,6 +25,13 @@ class IdleGoal:
 
 
 @dataclass(frozen=True)
+class GrowthGoal(IdleGoal):
+    expected_titles: tuple[str, ...]
+    source_path: str
+    finding: str
+
+
+@dataclass(frozen=True)
 class IdleProfile:
     id: str
     source: str

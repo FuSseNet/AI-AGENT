@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from .activity import ActivityBusy
 from .config import ConfigError
-from .idle_state import IDLE_DDL, IdleProjectState
+from .idle_state import GROWTH_DDL, IDLE_DDL, IdleProjectState
 from .providers import ModelError
 
 
@@ -65,7 +65,7 @@ _USAGE_FIELDS = frozenset({"model", "request_id", "status", "duration_ms",
 _MAX_TEXT = 65_536
 _IDLE_LOCK_NAMESPACE = 724816204
 _IDLE_PROJECT_NAMESPACE = 724816205
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def checked_text(value: object, name: str, max_bytes: int = _MAX_TEXT) -> str:
@@ -249,10 +249,13 @@ class PostgresStore:
             for statement in _DDL:
                 conn.execute(statement)
             versions = conn.execute("SELECT version FROM assistant_lab.schema_version ORDER BY version").fetchall()
-            if any(row["version"] not in (1, SCHEMA_VERSION) for row in versions):
+            if any(not 1 <= row["version"] <= SCHEMA_VERSION for row in versions):
                 raise StorageError("Версия схемы не поддерживается этим приложением.")
             conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(1) ON CONFLICT DO NOTHING")
             for statement in IDLE_DDL:
+                conn.execute(statement)
+            conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(2) ON CONFLICT DO NOTHING")
+            for statement in GROWTH_DDL:
                 conn.execute(statement)
             conn.execute("INSERT INTO assistant_lab.schema_version(version) VALUES(%s) ON CONFLICT DO NOTHING",
                          (SCHEMA_VERSION,))
@@ -862,10 +865,10 @@ class PostgresStore:
                        NULL::integer AS attempt,NULL::text AS reason
                 FROM assistant_lab.tasks WHERE owner_id=%s
                 UNION ALL
-                SELECT t.id,a.status,t.created_at,'idle',t.project,t.goal,a.attempt,a.reason
-                FROM assistant_lab.idle_tasks t JOIN assistant_lab.idle_attempts a
+                SELECT t.id,coalesce(a.status,'queued'),t.created_at,'idle',t.project,t.goal,a.attempt,a.reason
+                FROM assistant_lab.idle_tasks t LEFT JOIN assistant_lab.idle_attempts a
                     ON a.task_id=t.id AND a.attempt=t.current_attempt
-                WHERE t.owner_id=%s
+                WHERE t.owner_id=%s AND (a.status IS NOT NULL OR t.current_attempt=0 AND t.growth IS NOT NULL)
                 ORDER BY created_at DESC,id LIMIT %s)
                 SELECT t.*, usage.requests,usage.unknown_requests,usage.measured_tokens,
                        usage.unknown_reserve,usage.duration_ms, history.attempts

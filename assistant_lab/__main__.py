@@ -49,7 +49,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--offset", type=int, help="Смещение страницы --list-tasks")
     modes.add_argument("--demo-idle", action="store_true", help="Автономный цикл на учебном каталоге без модели")
     result.add_argument("--idle-interval", metavar="СЕКУНДЫ",
-                        help="Повторять автономные циклы с паузой до выполнения плана")
+                        help="Повторять автономные циклы. С PostgreSQL после плана искать новые цели")
     result.add_argument("--owner", help="Профиль PostgreSQL для --idle (по умолчанию local-owner)")
     result.add_argument("--idle-profile", type=Path, help="JSON с настройками фонового проекта")
     modes.add_argument("--demo-search", metavar="ТЕКСТ",

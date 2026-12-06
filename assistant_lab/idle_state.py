@@ -4,6 +4,8 @@ from dataclasses import dataclass, replace
 import json
 from uuid import uuid4
 
+from .idle_profile import GrowthGoal
+
 
 IDLE_DDL = (
     """CREATE TABLE IF NOT EXISTS assistant_lab.idle_tasks (
@@ -22,6 +24,14 @@ IDLE_DDL = (
            PRIMARY KEY(task_id,attempt))""",
     """CREATE INDEX IF NOT EXISTS idle_tasks_recent
            ON assistant_lab.idle_tasks(owner_id,created_at DESC,id)""",
+)
+
+GROWTH_DDL = (
+    "ALTER TABLE assistant_lab.idle_tasks ADD COLUMN IF NOT EXISTS growth jsonb",
+    """CREATE TABLE IF NOT EXISTS assistant_lab.idle_growth_scans (
+           owner_id text NOT NULL, project text NOT NULL, revision text NOT NULL,
+           run_id text NOT NULL, status text NOT NULL, next_scan_at timestamptz NOT NULL,
+           PRIMARY KEY(owner_id,project))""",
 )
 
 
@@ -56,6 +66,47 @@ class IdleProjectState:
                     ON a.task_id=t.id AND a.attempt=t.current_attempt
                 WHERE t.owner_id=%s AND t.project=%s""", (self.owner_id, self.project)).fetchall()
         return {row["target"]: IdleAttempt(**row) for row in rows}
+
+    def growth_goals(self):
+        with self.conn.transaction():
+            rows = self.conn.execute("""
+                SELECT target,goal,acceptance,growth FROM assistant_lab.idle_tasks
+                WHERE owner_id=%s AND project=%s AND growth IS NOT NULL ORDER BY created_at,id
+                """, (self.owner_id, self.project)).fetchall()
+        return tuple(GrowthGoal(row["target"], row["goal"], tuple(row["acceptance"]),
+                                tuple(row["growth"]["expected_titles"]), row["growth"]["source_path"],
+                                row["growth"]["finding"]) for row in rows)
+
+    def begin_growth_scan(self, revision, run_id):
+        with self.conn.transaction():
+            row = self.conn.execute("""
+                INSERT INTO assistant_lab.idle_growth_scans AS scan
+                    (owner_id,project,revision,run_id,status,next_scan_at)
+                VALUES(%s,%s,%s,%s,'running',now()+interval '10 minutes')
+                ON CONFLICT(owner_id,project) DO UPDATE SET revision=excluded.revision,
+                    run_id=excluded.run_id,status=excluded.status,next_scan_at=excluded.next_scan_at
+                WHERE scan.revision<>excluded.revision OR scan.next_scan_at<=now() RETURNING run_id
+                """, (self.owner_id, self.project, revision, run_id)).fetchone()
+        return row is not None
+
+    def finish_growth_scan(self, run_id, status, goal=None):
+        with self.conn.transaction():
+            if goal is not None:
+                metadata = {"expected_titles": goal.expected_titles, "source_path": goal.source_path,
+                            "finding": goal.finding, "analysis_run_id": run_id}
+                row = self.conn.execute("""
+                    INSERT INTO assistant_lab.idle_tasks(id,owner_id,project,target,goal,acceptance,current_attempt,growth)
+                    VALUES(%s::uuid,%s,%s,%s,%s,%s::jsonb,0,%s::jsonb)
+                    ON CONFLICT(owner_id,project,target) DO NOTHING RETURNING id
+                    """, (str(uuid4()), self.owner_id, self.project, goal.target, goal.description,
+                          json.dumps(goal.acceptance), json.dumps(metadata))).fetchone()
+                status = "queued" if row else "duplicate"
+            self.conn.execute("""
+                UPDATE assistant_lab.idle_growth_scans SET status=%s,
+                    next_scan_at=CASE WHEN %s IN ('queued','paused') THEN now() ELSE now()+interval '10 minutes' END
+                WHERE owner_id=%s AND project=%s AND run_id=%s
+                """, (status, status, self.owner_id, self.project, run_id))
+        return status
 
     def start(self, target, goal, acceptance, base_commit, identity, run_id):
         with self.conn.transaction():
