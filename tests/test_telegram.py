@@ -244,6 +244,15 @@ class TelegramRoundTrip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.edit_message_text.await_count, 2)
         self.assertEqual(store.usage(owner, first.id), [])
         self.assertEqual(store.usage(owner, second.id), [])
+        bot.create_forum_topic.assert_awaited_once_with(12, "От CLI")
+        store.rename_conversation(owner, cid, "Название из TUI")
+        self.assertTrue(await deliver_one(store, bot, owner))
+        bot.edit_forum_topic.assert_awaited_once_with(12, 42, name="Название из TUI")
+        receive(store, owner, bot_id, {"update_id": 6, "message": {
+            "chat": {"type":"private","id":12}, "from":{"id":12}, "message_thread_id":42,
+            "forum_topic_edited":{"name":"Название из Telegram"}}})
+        self.assertEqual(service.list_conversations(owner)[0]["title"], "Название из Telegram")
+        self.assertFalse(await deliver_one(store, bot, owner))
 
     @staticmethod
     def clean(store, owner, bot_id):

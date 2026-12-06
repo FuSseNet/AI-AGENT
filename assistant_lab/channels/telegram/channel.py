@@ -61,7 +61,8 @@ def receive(store, owner, bot_id, update, memory=False):
     if chat.get("type") != "private" or type(user) is not int or user != chat.get("id"):
         return
     value = (message.get("text") or "").strip()
-    if not value:
+    renamed = (message.get("forum_topic_edited") or {}).get("name")
+    if not value and not renamed:
         return
     first, _, arg = value.partition(" ")
     cmd = first.split("@")[0] if first.startswith("/") else ""
@@ -86,6 +87,12 @@ def receive(store, owner, bot_id, update, memory=False):
         topic = conn.execute("SELECT conversation_id FROM assistant_lab.tg_topics WHERE owner_id=%s AND thread_id=%s",
                              (owner, thread)).fetchone()
         cid = str(topic["conversation_id"]) if topic else None
+        if renamed:
+            if cid and isinstance(renamed, str) and renamed.strip():
+                conn.execute("UPDATE assistant_lab.tg_topics SET title=%s WHERE conversation_id=%s", (renamed,cid))
+                conn.execute("UPDATE assistant_lab.conversations SET title=%s WHERE id=%s AND owner_id=%s",
+                             (renamed,cid,owner))
+            return
         if cmd == "/start" and arg.startswith("open_"):
             cmd, arg = "/chats", arg[5:]
         if cmd == "/new":

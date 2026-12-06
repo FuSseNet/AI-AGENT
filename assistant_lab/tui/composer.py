@@ -7,7 +7,7 @@ import re
 from rich.highlighter import Highlighter
 from rich.text import Text
 from textual import events
-from textual.widgets import Input, OptionList
+from textual.widgets import Input, OptionList, TextArea
 from textual.widgets.option_list import Option
 from ..skills import SkillRegistry
 
@@ -62,14 +62,19 @@ class SkillSource:
 
 
 COMMAND_STYLE = "bold bright_cyan"
+FILE_STYLE = "bold bright_green"
 
 
 class CommandHighlight(Highlighter):
-    def __init__(self, source: SkillSource, *, partial=False):
+    def __init__(self, source: SkillSource, *, files=None, partial=False):
         self.source = source
         self.partial = partial
+        self.files = files
 
     def highlight(self, text: Text) -> None:
+        paths = (item.value for item in self.files.files) if self.files else ()
+        for ref in file_tokens(text.plain, paths).finditer(text.plain):
+            text.stylize(FILE_STYLE, *ref.span())
         value = text.plain.lstrip()
         if not value.startswith("/"):
             return
@@ -80,15 +85,42 @@ class CommandHighlight(Highlighter):
             text.stylize(COMMAND_STYLE, start, start + len(token))
 
 
-class ChatInput(Input):
+class ChatInput(TextArea):
     def __init__(self, sources: Sequence[CompletionSource], **kwargs):
-        super().__init__(**kwargs)
+        self.highlighter = kwargs.pop("highlighter")
+        super().__init__(show_line_numbers=False, highlight_cursor_line=False, tab_behavior="focus", **kwargs)
         self.sources = {source.trigger: source for source in sources}
         self.matches = []
 
     def on_mount(self):
         self.watch(self, "selection", lambda: self.refresh_menu())
-        self.watch(self, "value", lambda: self.refresh_menu())
+
+    @property
+    def value(self):
+        return self.text
+
+    @value.setter
+    def value(self, value):
+        self.load_text(value)
+        self.cursor_position = len(value)
+
+    @property
+    def cursor_position(self):
+        return self.document.get_index_from_location(self.cursor_location)
+
+    @cursor_position.setter
+    def cursor_position(self, index):
+        self.move_cursor(self.document.get_location_from_index(index))
+
+    def get_line(self, line_index):
+        return self.highlighter(super().get_line(line_index))
+
+    def on_text_area_changed(self):
+        self.refresh_menu()
+
+    def replace_span(self, value, start, end):
+        self.replace(value, self.document.get_location_from_index(start), self.document.get_location_from_index(end))
+        self.cursor_position = start + len(value)
 
     @property
     def menu(self):
@@ -117,7 +149,7 @@ class ChatInput(Input):
         if found != self.matches:
             self.matches = found
             self.menu.clear_options().add_options([
-                Option(Text.assemble((source.trigger + item.value, COMMAND_STYLE), "   ", item.description))
+                Option(Text.assemble((source.trigger + item.value, FILE_STYLE if source.trigger == '@' else COMMAND_STYLE), "   ", item.description))
                 for item in found
             ])
             if found:
@@ -147,15 +179,23 @@ class ChatInput(Input):
         replacement = token[0] + self.matches[index].value
         if end == len(self.value):
             replacement += " "
-        self.replace(replacement, pos - len(token), end)
+        self.replace_span(replacement, pos - len(token), end)
         self.menu.display = False
 
     def replace_file(self, path, span):
         start, end = span
-        self.replace("@" + path + (" " if end == len(self.value) else ""), start, end)
+        self.replace_span("@" + path + (" " if end == len(self.value) else ""), start, end)
         self.menu.display = False
 
     def on_key(self, event: events.Key):
+        if event.key in ("enter", "shift+enter", "ctrl+j"):
+            event.stop()
+            event.prevent_default()
+            if event.key == "enter":
+                self.post_message(Input.Submitted(self, self.value))
+            else:
+                self.replace("\n", *sorted(self.selection))
+            return
         if not self.menu.display or not self.matches or event.key not in ("up", "down", "tab", "escape"):
             return
         event.stop()
