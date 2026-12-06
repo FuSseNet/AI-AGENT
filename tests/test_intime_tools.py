@@ -33,6 +33,25 @@ class IntimeTests(unittest.TestCase):
             lesson, = result["days"][0]["lessons"]
             self.assertEqual((lesson["start"], lesson["end"]), ("08:45", "10:20"))
 
+    def test_group_by_number_and_faculty_alias(self):
+        directories = {
+            "faculties": [{"id": "a", "name": 'Научно-образовательный центр "Высшая ИТ школа"'},
+                          {"id": "b", "name": "Другой факультет"}],
+            "faculties/a/groups": [{"id": "g", "name": "972301"}],
+            "faculties/b/groups": [{"id": "g2", "name": "972301"}],
+            "schedule/group?id=g&dateFrom=2026-12-06&dateTo=2026-12-12": {"grid": []},
+        }
+        self.get.side_effect = directories.__getitem__
+        args = {"group": "972301", "date_from": "2026-12-06"}
+        found = self.registry.execute("intime_group_schedule", {**args, "faculty": "ХИТс"})
+        self.assertEqual(found["group"], "972301")
+        self.assertTrue(found["ok"])
+        self.assertNotIn("faculties/b/groups", [call.args[0] for call in self.get.call_args_list])
+        ambiguous = self.registry.execute("intime_group_schedule", args)
+        self.assertEqual(ambiguous["error"], "ambiguous_group")
+        self.assertEqual(len(ambiguous["candidates"]), 2)
+        self.assertEqual(self.registry.execute("intime_group_schedule", {"group": "999"})["error"], "group_not_found")
+
     def test_invalid_arguments_and_upstream_errors(self):
         for args in ({"kind": "groups"}, {"kind": "groups", "faculty_id": "../x"}):
             self.assertFalse(self.registry.execute("intime_lookup", args)["ok"])

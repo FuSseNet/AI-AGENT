@@ -1,4 +1,5 @@
 import asyncio
+import pyperclip
 from time import monotonic
 from rich.text import Text
 import sys
@@ -37,6 +38,7 @@ class ChatApp(App):
 
     def __init__(self, service, owner, *, mock=False, env_file=Path("deploy/assistant.env"), project=None):
         super().__init__()
+        self.system_clipboard = None
         self.service = service
         self.owner = owner
         self.mock = mock
@@ -68,6 +70,8 @@ class ChatApp(App):
         yield Footer()
 
     async def on_mount(self):
+        if not self.is_headless:
+            self.system_clipboard = pyperclip
         self.sidebar.finish_rename()
         self.chat.display = False
         await self.sync_view()
@@ -77,6 +81,26 @@ class ChatApp(App):
         if self.mock:
             self.run_worker(mock_loop(self.service, self.owner, self.notices), exit_on_error=False)
         self.sidebar.focus_list()
+
+    @property
+    def clipboard(self):
+        if self.system_clipboard is not None:
+            try:
+                return self.system_clipboard.paste().replace("\r\n", "\n")
+            except (pyperclip.PyperclipException, OSError):
+                pass
+        return super().clipboard
+
+    def copy_to_clipboard(self, text):
+        if self.system_clipboard is not None:
+            try:
+                self.system_clipboard.copy(text)
+            except (pyperclip.PyperclipException, OSError):
+                pass
+            else:
+                self._clipboard = text
+                return
+        super().copy_to_clipboard(text)
 
     def on_unmount(self):
         self._view_stopped = True
