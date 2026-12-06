@@ -66,6 +66,33 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml exec -T gateway pyt
 TUI сама обычный worker не запускает. Для этого профиля достаточно одного
 рабочего процесса; перед повторным запуском останови прежний.
 
+Для общей очереди и фонового развития Study Planner запусти этот worker
+с тем же профилем и владельцем вместо команды `worker --loop` выше:
+
+```powershell
+.\.venv\Scripts\python.exe -m assistant_lab --env-file deploy/assistant.env --owner local-owner --idle --idle-interval 30
+```
+
+В этом режиме поручения TUI и Telegram обрабатываются первыми. При свободной
+очереди worker развивает Study Planner. Для уже привязанного бота запусти
+доставку отчётов в отдельном терминале с тем же профилем:
+
+```powershell
+.\.venv\Scripts\python.exe -m assistant_lab.channels.telegram --env-file deploy/assistant.env --owner local-owner poll
+```
+
+Для первой привязки используй [инструкцию Telegram](TELEGRAM.md).
+
+### OpenRouter как провайдер модели
+
+Рабочий профиль также может направлять запросы модели напрямую в OpenRouter
+через стандартный HTTP-клиент Python. Укажи в приватном `deploy/assistant.env`
+адрес `ASSISTANT_GATEWAY_URL=https://openrouter.ai/api/v1`, ID модели с поддержкой
+tool calling в `ASSISTANT_MODEL` и её ключ OpenRouter в `ASSISTANT_API_KEY`.
+Сохрани существующий `ASSISTANT_DATABASE_URL`. Если профиль содержит локальный
+alias `assistant-embedding`, очисти `ASSISTANT_EMBEDDING_MODEL` до настройки
+совместимой модели эмбеддингов для выбранного провайдера.
+
 ## 3. TUI — второй терминал
 
 ```powershell

@@ -560,8 +560,10 @@ def run_idle(root, model_factory, *, demo, max_steps, max_calls, read_budget, se
             outcome = "busy"
         if outcome in {"queued", "growth_queued"}:
             continue
-        if outcome == "failed" or (interval is None and outcome in {"owner_failed", "growth_task_failed"}):
+        if interval is None:
+            return int(outcome in {"failed", "owner_failed", "growth_task_failed"})
+        if outcome == "failed" and service is None:
             return 1
-        if interval is None or outcome == "finished":
+        if outcome == "finished":
             return 0
         time.sleep(interval)
