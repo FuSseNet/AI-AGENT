@@ -1,0 +1,7 @@
+.env
+assistant.env
+litellm.config.json
+*.tmp
+searxng/settings.yml
+google-calendar.key
+google-calendar.client.json
