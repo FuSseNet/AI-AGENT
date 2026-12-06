@@ -115,6 +115,12 @@ class ChatInput(TextArea):
     def get_line(self, line_index):
         return self.highlighter(super().get_line(line_index))
 
+    def action_paste(self):
+        text = self.app.clipboard
+        if text and not self.read_only:
+            result = self.replace(text, *sorted(self.selection))
+            self.move_cursor(result.end_location)
+
     def on_text_area_changed(self):
         self.refresh_menu()
 

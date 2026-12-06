@@ -43,6 +43,26 @@ class ProjectAccessTests(unittest.IsolatedAsyncioTestCase):
         # This isolated instance is not mounted: submitting must not render widgets.
         self.assertEqual(event.input.value, "hello")
 
+    async def test_composer_copies_and_pastes_system_text(self):
+        app, service = self.app()
+        app.current = None
+        service.list_conversations.return_value = []
+        async with app.run_test() as pilot:
+            app.system_clipboard = Mock()
+            app.select_chat("test-chat")
+            field = app.chat.field
+            field.value = "текст"
+            await pilot.press("shift+home", "ctrl+c")
+            app.system_clipboard.copy.assert_called_once_with("текст")
+            self.assertEqual(field.selected_text, "текст")
+            app.system_clipboard.paste.return_value = ""
+            await pilot.press("ctrl+v")
+            self.assertEqual(field.selected_text, "текст")
+            app.system_clipboard.paste.return_value = "из браузера\r\nвторая строка"
+            await pilot.press("ctrl+v")
+            self.assertEqual(field.value, "из браузера\nвторая строка")
+            service.submit.assert_not_called()
+
     async def test_explicit_project_is_validated_and_submitted(self):
         with TemporaryDirectory(prefix="tui-approved-") as temporary:
             project = Path(temporary)

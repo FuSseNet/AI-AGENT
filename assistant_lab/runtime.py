@@ -276,6 +276,9 @@ class TaskExecutor:
             from .tool_registry import ToolRegistry
             from .intime_tools import IntimeTools
             tools = ToolRegistry(tools, IntimeTools(gateway.budget))
+            prompt += ("\nДля расписания группы ТГУ вызови intime_group_schedule с номером группы из сообщения. "
+                       "Факультет необязателен. При нескольких совпадениях уточняй по названиям из candidates. "
+                       "Идентификаторы InTime инструмент находит сам.")
             from .web_search import WEB_SEARCH_PROMPT, load_web_search_tools
             web_tools = load_web_search_tools(cfg.values, budget=gateway.budget)
             if web_tools is not None:
