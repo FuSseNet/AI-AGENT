@@ -3,23 +3,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
+from html import escape
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
-from queue import Queue
+import subprocess
+import sys
 from tempfile import mkdtemp
-from threading import Event, Thread
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
-
-from textual.widgets import Input
 
 from assistant_lab import __main__ as cli
 from assistant_lab import idle
 from assistant_lab.config import load_env
+from assistant_lab.idle_profile import load_idle_profile
 from assistant_lab.service import AssistantService
 from assistant_lab.storage import PostgresStore
 from assistant_lab.tui.app import ChatApp
+from assistant_lab.tui.composer import ChatInput
 
 
 def require(condition, message):
@@ -32,7 +36,7 @@ async def submit_from_tui(service, owner, env_file):
     goal = "Reply with IDLE_PRIORITY_OK."
     async with app.run_test() as pilot:
         await pilot.press("ctrl+n")
-        field = app.query_one("#message", Input)
+        field = app.query_one("#message", ChatInput)
         field.value = goal
         field.focus()
         await pilot.press("enter")
@@ -53,79 +57,30 @@ def events_for(root, run_id):
     ]
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--env-file", type=Path, default=Path("deploy/assistant.env"))
-    parser.add_argument("--owner", default="manual-check")
-    parser.add_argument("--evidence-parent", type=Path, default=Path("runs/study-planner-e2e"))
-    parser.add_argument("--fixture", action="store_true")
-    args = parser.parse_args()
-    env_file = args.env_file.resolve()
-    owner = f"{args.owner}-{uuid4().hex[:8]}"
-    store = PostgresStore(os.environ["ASSISTANT_TEST_DATABASE_URL"])
-    evidence_parent = args.evidence_parent.resolve()
-    evidence_parent.mkdir(parents=True, exist_ok=True)
-    root = Path(mkdtemp(prefix="idle-priority-", dir=evidence_parent))
-    print(f"Evidence directory: {root}", flush=True)
-    print(f"Owner: {owner}. Model: {'scripted fixture' if args.fixture else 'configured gateway'}.", flush=True)
-
-    ready = Event()
-    release = Event()
-    finished = Event()
-    outcome = Queue()
-    staged = []
-    task_id = None
+def run_worker(root, owner, env_file, profile, fixture, hold=None):
     original_stage = idle._stage_view
 
     @contextmanager
-    def hold_first_publication(catalog, name, rule, run_id, result, demo):
+    def hold_publication(catalog, name, rule, run_id, result, demo):
+        ready, release = hold
         with original_stage(catalog, name, rule, run_id, result, demo) as view:
             require((view / "view.json").is_file() and (view / "report.md").is_file(),
                     "Staged view bundle is incomplete.")
-            staged.append((name, run_id))
-            if len(staged) == 1:
-                print(f"Publication paused after preparing: {name}", flush=True)
-                ready.set()
-                require(release.wait(30), "Timed out waiting for TUI submission.")
-            elif len(staged) == 2:
-                require(task_id is not None, "Idle resumed without a TUI task.")
-                task = store.get_task(owner, task_id)
-                require(task.status == "completed" and task.run_id is not None,
-                        f"Idle resumed before the task completed: {task.status}, {task.error_code}.")
-                first_name, first_run = staged[0]
-                require((name, run_id) == (first_name, first_run), "Restart started a new background attempt.")
-                first_events = events_for(root, first_run)
-                require("idle_deferred" in first_events and "idle_resumed" in first_events
-                        and "idle_published" not in first_events, "The saved attempt was not resumed.")
-                require(not (catalog / first_name).exists(),
-                        "The deferred attempt left a published view.")
-                print(f"Verified idle_deferred, then task {task.id} completed, then prepared {name}.", flush=True)
-            yield view
-
-    def worker(*options):
-        try:
-            outcome.put(cli.main(["--idle", "--owner", owner, "--env-file", str(env_file), *options]))
-        except BaseException as error:
-            outcome.put(error)
-        finally:
-            finished.set()
+            print(f"Publication paused after preparing: {name}, PID {os.getpid()}", flush=True)
             ready.set()
-
-    def check_worker():
-        exit_result = outcome.get_nowait()
-        if isinstance(exit_result, BaseException):
-            raise exit_result
-        require(exit_result == 0, f"Idle exited with status {exit_result}.")
+            require(release.wait(90), "Timed out waiting for TUI submission.")
+            yield view
 
     with ExitStack() as patches:
         patches.enter_context(patch.object(cli, "ROOT", root))
-        patches.enter_context(patch.object(idle, "_stage_view", hold_first_publication))
-        if args.fixture:
-            fixture = idle.IdleDemoModel()
+        if hold is not None:
+            patches.enter_context(patch.object(idle, "_stage_view", hold_publication))
+        if fixture:
+            model = idle.IdleDemoModel()
 
             def complete(_gateway, messages, tools):
                 if any(tool["function"]["name"] == "list_work" for tool in tools):
-                    return fixture.complete(messages, tools)
+                    return model.complete(messages, tools)
                 return {"role": "assistant", "content": "IDLE_PRIORITY_OK"}
 
             patches.enter_context(patch.object(cli.GatewayClient, "complete", complete))
@@ -135,43 +90,146 @@ def main():
                 "ASSISTANT_API_KEY": "fixture",
                 "ASSISTANT_EMBEDDING_MODEL": "",
             }))
-        else:
-            config = load_env(env_file)
-            require(config.get("ASSISTANT_GATEWAY_URL") and config.get("ASSISTANT_MODEL"),
-                    "Set ASSISTANT_GATEWAY_URL and ASSISTANT_MODEL in the selected gateway profile.")
+        raise SystemExit(cli.main(["--idle", "--owner", owner, "--env-file", str(env_file),
+                                   "--idle-profile", str(profile)]))
 
-        worker_thread = Thread(target=worker, daemon=True)
-        worker_thread.start()
-        try:
-            require(ready.wait(180), "Idle did not prepare a view within 180 seconds.")
-            if finished.is_set():
-                check_worker()
-                raise RuntimeError("Idle exited before the first publication attempt.")
-            task_id = asyncio.run(submit_from_tui(AssistantService(store), owner, env_file))
-        finally:
-            release.set()
-        require(finished.wait(240), "The first worker did not finish after serving the owner task.")
-        check_worker()
-        paused, = [row for row in store.dashboard(owner) if row["kind"] == "idle"]
-        require((paused["status"], paused["reason"], paused["attempt"]) == ("paused", "owner_priority", 1),
-                "The dashboard did not retain the paused background task.")
-        finished.clear()
-        Thread(target=worker, args=("--idle-interval", "1"), daemon=True).start()
-        require(finished.wait(240), "The restarted worker did not finish.")
-        check_worker()
 
-    require(len(staged) >= 2, "Idle did not retry publication after the TUI task.")
-    view_name, published_run = staged[1]
-    require("idle_published" in events_for(root, published_run), "The resumed run did not publish.")
-    resumed, = [row for row in store.dashboard(owner) if row["id"] == paused["id"]]
-    require((resumed["status"], resumed["attempt"]) == ("completed", 1),
-            "The dashboard did not retain the identity of the completed background task.")
-    require([entry["status"] for entry in resumed["attempts"][0]["transitions"]]
-            == ["running", "paused", "running", "completed"], "The dashboard lost the attempt history.")
-    target = root / "study_planner" / "views" / view_name
-    require((target / "view.json").is_file() and (target / "report.md").is_file(),
-            "The resumed run did not publish both files.")
+@contextmanager
+def worker_process(context, root, owner, env_file, profile, fixture, hold=None):
+    worker = context.Process(target=run_worker, args=(root, owner, env_file, profile, fixture, hold))
+    worker.start()
+    try:
+        yield worker
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+        worker.join()
+        worker.close()
+
+
+def check_worker(worker, timeout):
+    worker.join(timeout)
+    require(worker.exitcode == 0, f"Worker PID {worker.pid} exit status: {worker.exitcode}.")
+
+
+def wait_for_publication(worker, ready):
+    deadline = monotonic() + 180
+    while not ready.wait(0.1):
+        require(worker.is_alive(), f"Worker exited before preparing the view: {worker.exitcode}.")
+        require(monotonic() < deadline, "Idle did not prepare a view within 180 seconds.")
+
+
+def dashboard_row(store, owner):
+    row, = [item for item in store.dashboard(owner) if item["kind"] == "idle"]
+    return row
+
+
+def save_dashboard(root, owner, env_file, row, history):
+    output = subprocess.run(
+        [sys.executable, "-X", "utf8", "-m", "assistant_lab.application_cli", "--env-file", str(env_file),
+         "--owner", owner, "dashboard"],
+        capture_output=True, text=True, encoding="utf-8", check=True, timeout=30,
+    ).stdout
+    (root / "dashboard.html").write_text(output, encoding="utf-8")
+    rendered = next((part for part in output.split("<tr>") if f'<td>{row["id"]}</td>' in part), "")
+    require("Фоновая (idle)" in rendered and "<summary>Попытки</summary>" in rendered,
+            "The HTML dashboard did not render the background attempt.")
+    position = rendered.index("<summary>Попытки</summary>")
+    for transition in history:
+        label = f'{transition["time"]} · {transition["status"]}'
+        if transition.get("reason"):
+            label += f' · {transition["reason"]}'
+        position = rendered.find(f"<li>{escape(label)}</li>", position)
+        require(position >= 0, "The HTML dashboard did not render transitions in order.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env-file", type=Path, default=Path("deploy/assistant.env"))
+    parser.add_argument("--owner", default="manual-check")
+    parser.add_argument("--evidence-parent", type=Path, default=Path("runs/study-planner-e2e"))
+    parser.add_argument("--fixture", action="store_true")
+    args = parser.parse_args()
+    env_file = args.env_file.resolve()
+    owner = f"{args.owner}-{uuid4().hex[:8]}"
+    database = os.environ["ASSISTANT_TEST_DATABASE_URL"]
+    os.environ["ASSISTANT_DATABASE_URL"] = database
+    if not args.fixture:
+        config = load_env(env_file)
+        require(config.get("ASSISTANT_GATEWAY_URL") and config.get("ASSISTANT_MODEL"),
+                "Set ASSISTANT_GATEWAY_URL and ASSISTANT_MODEL in the selected gateway profile.")
+    store = PostgresStore(database)
+    evidence_parent = args.evidence_parent.resolve()
+    evidence_parent.mkdir(parents=True, exist_ok=True)
+    root = Path(mkdtemp(prefix="idle-priority-", dir=evidence_parent))
+    settings = load_idle_profile(None, demo=False)
+    goal = settings.goals[0]
+    target = root / settings.catalog / goal.target
+    profile = root / "idle-profile.json"
+    goal_settings = asdict(goal)
+    del goal_settings["target"]
+    profile.write_text(json.dumps({**asdict(settings), "goals": {goal.target: goal_settings}}), encoding="utf-8")
+    print(f"Evidence directory: {root}", flush=True)
+    print(f"Owner: {owner}. Model: {'scripted fixture' if args.fixture else 'configured gateway'}.", flush=True)
+
+    context = get_context("spawn")
+    ready = context.Event()
+    release = context.Event()
+    worker_args = (owner, env_file, profile, args.fixture)
+    with worker_process(context, root, *worker_args, hold=(ready, release)) as first:
+        wait_for_publication(first, ready)
+        running = dashboard_row(store, owner)
+        require((running["status"], running["attempt"]) == ("running", 1), "The first attempt was not running.")
+        run_id = running["attempts"][0]["run_id"]
+        parallel_root = root / "parallel-worker"
+        parallel_root.mkdir()
+        # A separate root gives this process its own filesystem lock. The shared lock is in PostgreSQL.
+        with worker_process(context, parallel_root, *worker_args) as concurrent:
+            check_worker(concurrent, 30)
+        require(dashboard_row(store, owner) == running and not (parallel_root / settings.catalog).exists(),
+                "The parallel worker changed the in-progress attempt.")
+        task_id = asyncio.run(submit_from_tui(AssistantService(store), owner, env_file))
+        release.set()
+        check_worker(first, 240)
+
+    task = store.get_task(owner, task_id)
+    require(task.status == "completed" and task.run_id is not None,
+            f"The owner task did not complete: {task.status}, {task.error_code}.")
+    paused = dashboard_row(store, owner)
+    require((paused["id"], paused["status"], paused["reason"], paused["attempt"],
+             paused["attempts"][0]["run_id"]) == (running["id"], "paused", "owner_priority", 1, run_id),
+            "The dashboard did not retain the paused background attempt.")
+    paused_events = events_for(root, run_id)
+    require(paused_events.count("idle_deferred") == 1 and "idle_published" not in paused_events
+            and not target.exists(), "The deferred attempt left a published view.")
+    print(f"Verified idle_deferred, then TUI task {task.id} completed.", flush=True)
+
+    with worker_process(context, root, *worker_args) as restarted:
+        check_worker(restarted, 240)
+    resumed = dashboard_row(store, owner)
+    attempt, = resumed["attempts"]
+    require((resumed["id"], resumed["status"], resumed["attempt"], attempt["run_id"])
+            == (running["id"], "completed", 1, run_id), "Restart started a new background attempt.")
+    history = attempt["transitions"]
+    require([entry["status"] for entry in history] == ["running", "paused", "running", "completed"],
+            "The dashboard lost the attempt history.")
+    events = events_for(root, run_id)
+    require(events.count("idle_resumed") == 1 and events.count("idle_published") == 1
+            and events.count("gateway_request") == paused_events.count("gateway_request"),
+            "The saved proposal was not resumed and published exactly once.")
+    save_dashboard(root, owner, env_file, resumed, history)
+
+    artifacts = [target / "view.json", target / "report.md"]
+    original = [(file.read_bytes(), file.stat().st_mtime_ns) for file in artifacts]
+    require(run_id in original[1][0].decode("utf-8"), "The report lost the ID of the published attempt.")
+    with worker_process(context, root, *worker_args) as repeated:
+        check_worker(repeated, 30)
+    require(dashboard_row(store, owner) == resumed and events_for(root, run_id) == events,
+            "The repeated launch changed the completed attempt.")
+    require([(file.read_bytes(), file.stat().st_mtime_ns) for file in artifacts] == original,
+            "The repeated launch modified the published files.")
     print(f"PASS: TUI task {task_id} completed and Study Planner published {target}", flush=True)
+    print(f"Idle task {resumed['id']}, attempt 1, run {run_id}. Dashboard: {root / 'dashboard.html'}", flush=True)
 
 
 if __name__ == "__main__":

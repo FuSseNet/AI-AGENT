@@ -1,6 +1,6 @@
 # Проверка фонового режима Study Planner на Windows
 
-Сценарий проверяет MVP в ветке `feature/assistant-owner-queue`. Живая модель через Unsloth и LiteLLM выбирает представление Study Planner. В момент первой публикации тестовое TUI отправляет поручение в PostgreSQL. Агент уступает ему приоритет, выполняет его, возвращается к фоновой работе и публикует представление.
+Сценарий проверяет сохранение фоновой попытки в ветке `feature/idle-task-persistence`. Worker готовит представление `upcoming` для Study Planner. Перед публикацией Textual TUI отправляет поручение в PostgreSQL. Worker уступает ему приоритет, выполняет поручение и завершает процесс. Следующий процесс возобновляет сохранённую попытку и публикует представление.
 
 ## Что понадобится
 
@@ -17,15 +17,10 @@
 ## 1. Открыть рабочую ветку
 
 Откройте **PowerShell 7** под своей учётной записью. Пройдите шаги в одном окне.
-Для чистого прогона клонируйте ветку в новую папку. Если репозиторий уже
-открыт на актуальной `feature/assistant-owner-queue`, вместо клонирования
-укажите путь к рабочей копии в `$repo` и выполните команды от `Set-Location`.
+Укажите путь к чистой рабочей копии ветки `feature/idle-task-persistence`.
 
 ```powershell
-$repo = Join-Path $HOME ('ai-agent-e2e-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-git clone --branch feature/assistant-owner-queue --single-branch https://github.com/FuSseNet/AI-AGENT.git $repo
-if ($LASTEXITCODE -ne 0) { throw 'Проверьте доступ к репозиторию.' }
-
+$repo = Read-Host 'Путь к рабочей копии feature/idle-task-persistence'
 Set-Location -LiteralPath $repo
 git status --short --branch
 git log -1 --oneline
@@ -55,6 +50,14 @@ python --version
 Скрипт подготовит `.venv` и установит зависимости приложения с Textual и PostgreSQL. Создаст или запустит совместимый контейнер `ai-agent-test-pg` на `127.0.0.1:55432`, включит `vector` и применит схему приложения. Ожидается `Test PostgreSQL and Python dependencies are ready.`. Для прогона используется эта отдельная тестовая база. У LiteLLM будет собственный контейнер PostgreSQL, по умолчанию на порту `5434`.
 
 Если уже есть контейнер `ai-agent-test-pg` с другими настройками или занят порт `55432`, выясните, что использует имя или порт, прежде чем повторять команду. Подготовка сверяет метку, образ и порт существующей базы.
+
+Для прогона с тестовым ответом модели после подготовки базы выполните:
+
+```powershell
+& $runner -Mode Scenario -Repo $repo -Owner 'fixture-check' -Fixture
+```
+
+Этот вариант использует тот же PostgreSQL, Textual TUI и отдельные процессы worker. Для проверки живой модели продолжите со следующего шага.
 
 ## 3. Загрузить модель и проверить порт Unsloth
 
@@ -134,10 +137,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Приложение не смогло обр�
 1. `Evidence directory: …` и `Model: configured gateway`.
 2. `Publication paused after preparing: …` — первый выбор живой модели.
 3. `TUI submission: …, queued` — поручение помещено в PostgreSQL.
-4. `Verified idle_deferred, then task … completed, then prepared …` — приоритет поручения и возобновление фоновой работы.
-5. `PASS: TUI task … completed and Study Planner published …` — есть опубликованный комплект.
-
-Модель может предложить `upcoming`, `completed` или `by-subject`. После выполнения поручения она может выбрать другое представление. Это допустимо, если оно прошло проверку и опубликовано с отчётом.
+4. `Verified idle_deferred, then TUI task … completed.` — поручение завершилось до возобновления фоновой работы.
+5. `PASS: TUI task … completed and Study Planner published …` — новая копия worker опубликовала сохранённое представление `upcoming`. Повторный запуск оставил попытку и файлы без изменений.
 
 ## 6. Открыть результат
 
@@ -153,11 +154,11 @@ Get-Content -Encoding utf8 -LiteralPath (Join-Path $viewDir 'report.md')
 & $python -m study_planner --catalog $catalog --view $view
 ```
 
-Сценарий сохраняет результаты в `runs/study-planner-e2e/` внутри клона. После
-выполнения поручения первый worker завершается. Проверка читает из PostgreSQL
-статус `paused`, затем запускает новый worker. В JSONL той же попытки видны
-`idle_deferred`, `idle_resumed` и `idle_published`. В dashboard сохраняются ID
-задачи, номер попытки и история `running → paused → running → completed`.
+Сценарий сохраняет результаты в `runs/study-planner-e2e/`. Он проверяет блокировку
+PostgreSQL параллельным процессом с отдельным рабочим каталогом. После выполнения
+поручения первый процесс завершается. В новом процессе JSONL той же попытки
+дополняется событиями `idle_resumed` и `idle_published`. Файл `dashboard.html` содержит
+ID задачи, номер попытки и историю `running → paused → running → completed`.
 В `report.md` записан ID журнала опубликованной попытки.
 
 При ошибке посмотрите `runs/study-planner-e2e/idle-priority.log` и последние события из нового каталога. Отправьте нам хеш коммита, ID модели, `PASS` или первую ошибку, первое выбранное и опубликованное представления (если были) и путь `Evidence directory`. Профили `deploy/.env` и `deploy/assistant.env` содержат секреты и остаются на компьютере.

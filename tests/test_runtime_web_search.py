@@ -99,7 +99,7 @@ class RuntimeWebSearchTests(unittest.TestCase):
             result = self.run_search(self.task({"kind": "sandbox", "snapshot_id": "snapshot"}))
         self.assertEqual(result.status, "completed")
         self.assertEqual({item["function"]["name"] for item in self.catalogs[0]},
-                         {"read_file", "web_search"})
+                         {"read_file", "intime_lookup", "intime_schedule", "web_search"})
         local.execute.assert_not_called()
         self.web.execute.assert_called_once()
         docker_class.assert_called_once_with(manager_class.return_value, "snapshot", inputs=None)
