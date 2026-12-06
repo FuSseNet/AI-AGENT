@@ -27,10 +27,19 @@ async def deliver(conn, bot, owner, chat, event):
         topic = conn.execute("SELECT * FROM assistant_lab.tg_topics WHERE owner_id=%s AND conversation_id=%s FOR UPDATE",
                              (owner, cid)).fetchone()
         thread = topic["thread_id"]
+        if event.get("kind") == "rename":
+            if thread is not None:
+                try:
+                    await bot.edit_forum_topic(chat, thread, name=topic["title"])
+                except TelegramBadRequest as error:
+                    if "not modified" not in error.message.lower() and "not_modified" not in error.message.lower():
+                        raise
+            return
         if thread is None:
-            created = await bot.create_forum_topic(chat, topic["title"])
+            title = conn.execute("SELECT assistant_lab.tg_title(%s) AS title", (cid,)).fetchone()["title"]
+            created = await bot.create_forum_topic(chat, title)
             thread = created.message_thread_id
-            conn.execute("UPDATE assistant_lab.tg_topics SET thread_id=%s WHERE conversation_id=%s", (thread, cid))
+            conn.execute("UPDATE assistant_lab.tg_topics SET thread_id=%s,title=%s WHERE conversation_id=%s", (thread,title,cid))
     text = event.get("text", "")
     markup = None
     if event.get("menu"):

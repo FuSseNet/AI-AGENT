@@ -1,4 +1,7 @@
 from textual.app import ComposeResult
+from rich.cells import cell_len
+from rich.segment import Segment
+from textual.strip import Strip
 from textual.containers import Vertical
 from textual.widgets import OptionList, RichLog, Static
 
@@ -17,6 +20,35 @@ class Transcript(RichLog):
     def reset(self):
         self.cards.clear()
         self.clear()
+
+    @property
+    def allow_select(self):
+        return True
+
+    def get_selection(self, selection):
+        return selection.extract("\n".join(line.text for line in self.lines)), "\n"
+
+    def selection_updated(self, selection):
+        self.refresh()
+
+    def render_line(self, y):
+        x, top = self.scroll_offset
+        row = top + y
+        line = super().render_line(y)
+        if row >= len(self.lines):
+            return line
+        selected = self.text_selection
+        span = selected.get_span(row) if selected else None
+        if span:
+            text = self.lines[row].text
+            start, end = span
+            left = max(0, cell_len(text[:start]) - x)
+            right = max(left, cell_len(text if end == -1 else text[:end]) - x)
+            style = self.screen.get_component_rich_style("screen--selection")
+            middle = line.crop(left, right)
+            highlighted = Strip(Segment.apply_style(middle, post_style=style), middle.cell_length)
+            line = Strip.join([line.crop(0, left), highlighted, line.crop(right)])
+        return line.apply_offsets(x, row)
 
     def append_card(self, card, follow):
         self.cards.append(card)
@@ -42,6 +74,7 @@ class ChatPane(Vertical):
     #title { text-style: bold; color: $accent; }
     #log { height: 1fr; background: transparent; background-tint: transparent; }
     #status { height: auto; color: $text-muted; }
+    #message { height: auto; max-height: 5; min-height: 3; }
     #message, #suggestions { background: transparent; background-tint: transparent; }
     #suggestions { border: none; padding: 0; height: auto; max-height: 8; display: none; }
     """
@@ -51,7 +84,7 @@ class ChatPane(Vertical):
         self.skills = skills
         self.files = FileSource()
         self.parser = parser
-        self.highlight = CommandHighlight(skills)
+        self.highlight = CommandHighlight(skills, files=self.files)
 
     def compose(self) -> ComposeResult:
         yield Static("", id="title", markup=False)
@@ -59,8 +92,8 @@ class ChatPane(Vertical):
         yield Static("", id="status", markup=False)
         yield Static("", id="snapshot", markup=False)
         yield OptionList(id="suggestions")
-        yield ChatInput([self.skills, self.files], highlighter=CommandHighlight(self.skills, partial=True),
-                        placeholder="Сообщение · / навыки", id="message")
+        yield ChatInput([self.skills, self.files], highlighter=CommandHighlight(self.skills, partial=True, files=self.files),
+                        placeholder="Enter — отправить · Ctrl+J — новая строка", id="message")
 
     @property
     def field(self):
@@ -72,7 +105,7 @@ class ChatPane(Vertical):
         self.field.focus()
 
     def show_status(self, row, active):
-        self.query_one("#title", Static).update(row["custom_title"] or row["id"])
+        self.query_one("#title", Static).update(row["title"])
         statuses = {"queued":"В очереди", "running":"В работе", "completed":"Завершено",
                     "failed":"Ошибка", "waiting_input":"Ожидает ввода", "waiting_approval":"Ожидает подтверждения",
                     "canceled":"Отменено", "interrupted":"Прервано"}

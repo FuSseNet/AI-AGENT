@@ -23,7 +23,7 @@ from .mock import mock_loop
 from ..sandbox import SnapshotManager, SandboxError, snapshot_root, snapshot_label
 from .snapshot_picker import SnapshotPicker
 from .snapshot_changes import SnapshotChanges
-from textual.widgets import Static
+from textual.widgets import Static, TextArea
 from .telegram_panel import TelegramControl, TelegramPanel
 from .reminder_panel import ReminderPanel
 from .reminder_list import ReminderList
@@ -152,6 +152,12 @@ class ChatApp(App):
                 return
             self.chat.show_status(row, active)
             messages = await asyncio.to_thread(self.service.messages_after, self.owner, cid, self.cursor)
+            if sid and not paths and any(m.get("role") == "user" and "@/work/" in (m.get("content") or "")
+                                         for m in messages):
+                paths = await asyncio.to_thread(project_paths, self.snapshot_manager, sid)
+                if not self._view_available() or self.current != cid:
+                    return
+                self.chat.files.files.extend(Suggestion(path, "Проект") for path in paths)
             if self._view_available() and cid == self.current:
                 self.chat.append_messages(messages)
                 if messages:
@@ -239,9 +245,9 @@ class ChatApp(App):
             return
         self.run_worker(self.pick_attachment(), group="file-picker", exclusive=True)
 
-    @on(Input.Changed, "#message")
+    @on(TextArea.Changed, "#message")
     def remember_file_revision(self, event):
-        if FILE_TOKEN.search(event.value):
+        if FILE_TOKEN.search(event.text_area.text):
             if self.workspace_revision is not None:
                 self.draft_revisions.setdefault(self.current, self.workspace_revision)
         else:

@@ -38,7 +38,63 @@ class ReminderInputTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("textual"), "Requires the TUI extra")
+class ChatRenderingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_file_and_card_selection(self):
+        from textual.app import App
+        from rich.color import Color
+        from assistant_lab.skills import SkillRegistry
+        from assistant_lab.tui.chat_pane import ChatPane, Transcript
+        from assistant_lab.tui.composer import SkillSource, Suggestion
+
+        pane = ChatPane(SkillSource(SkillRegistry()))
+        app = App()
+        async with app.run_test() as pilot:
+            await app.screen.mount(pane)
+            path = "/work/spec file.md"
+            pane.files.files = [Suggestion(path, "Проект")]
+            pane.field.focus()
+            await pilot.press("@", "s", "tab")
+            self.assertEqual(pane.field.value, "@" + path + " ")
+
+            def green_text(strip):
+                return "".join(s.text for s in strip if s.style and s.style.color == Color.parse("bright_green"))
+
+            self.assertEqual(green_text(pane.field.render_line(0)), "@" + path)
+            await pilot.press("o", "k")
+            self.assertEqual(green_text(pane.field.render_line(0)), "@" + path)
+            pane.append_messages([
+                {"role": "user", "content": "See @" + path},
+                {"role": "assistant", "content": "```python\nprint(123)\n```"},
+            ])
+            await pilot.pause()
+            log = pane.query_one(Transcript)
+            for token in ("@" + path, "print"):
+                row = next(i for i, line in enumerate(log.lines) if token in line.text)
+                x = log.lines[row].text.index(token)
+                before = log.render_line(row).crop(x, x + len(token))
+                if token.startswith("@"):
+                    self.assertEqual(green_text(before), token)
+                await pilot.mouse_down(log, offset=(x, row))
+                await pilot.hover(log, offset=(x + len(token), row))
+                await pilot.mouse_up(log, offset=(x + len(token), row))
+                self.assertEqual(app.screen.get_selected_text(), token)
+                after = log.render_line(row).crop(x, x + len(token))
+                self.assertNotEqual(list(before)[0].style.bgcolor, list(after)[0].style.bgcolor)
+                await pilot.press("ctrl+c")
+                self.assertEqual(app.clipboard, token)
+
+
+@unittest.skipUnless(importlib.util.find_spec("textual"), "Requires the TUI extra")
 class MessageParserTests(unittest.TestCase):
+    def test_attachment_with_spaces_is_highlighted_in_full(self):
+        from assistant_lab.tui.composer import CommandHighlight, FileSource, Suggestion
+        from assistant_lab.skills import SkillRegistry
+        from assistant_lab.tui.composer import SkillSource
+        files = FileSource()
+        files.files = [Suggestion("/work/Тест файл.md", "Проект")]
+        text = CommandHighlight(SkillSource(SkillRegistry()), files=files)("Прочитай @/work/Тест файл.md сейчас")
+        self.assertEqual([text.plain[s.start:s.end] for s in text.spans], ["@/work/Тест файл.md"])
+
     def test_fences_keep_order_language_and_literal_content(self):
         from assistant_lab.tui.blocks import CodeBlock, MarkdownBlock
         from assistant_lab.tui.parser import parse_message
@@ -96,6 +152,7 @@ class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(app.query_one("#snapshot").display)
 
     async def test_send_switch_and_preserve_draft(self):
+        from assistant_lab.tui.composer import ChatInput
         from textual.widgets import Input, RichLog
         from assistant_lab.tui.app import ChatApp
 
@@ -138,7 +195,7 @@ class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("r")
             self.assertEqual(suggestions.option_count, 1)
             await pilot.press("tab")
-            self.assertEqual(app.query_one("#message", Input).value, "/review ")
+            self.assertEqual(app.query_one("#message", ChatInput).value, "/review ")
             await pilot.press("h", "i", "enter")
             submitted = service.list_tasks(owner)[0]
             self.assertEqual(submitted.goal, "/review hi")
@@ -174,10 +231,12 @@ class ChatInterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one("#welcome").display)
             await pilot.press("end", "enter")
             self.assertEqual(app.current, first)
-            self.assertEqual(app.query_one("#message", Input).value, "d")
+            self.assertEqual(app.query_one("#message", ChatInput).value, "d")
 
         async with ChatApp(service, owner, mock=True).run_test() as pilot:
-            await pilot.press("ctrl+n", "h", "i", "enter")
+            await pilot.press("ctrl+n", "h", "i", "shift+enter", "2", "ctrl+j", "3")
+            self.assertEqual(pilot.app.chat.field.value, "hi\n2\n3")
+            await pilot.press("enter")
             cid = pilot.app.current
             async with asyncio.timeout(10):
                 while len(service.history(owner, cid)) < 2:
