@@ -12,6 +12,7 @@ dependencies = ["tzdata; sys_platform == 'win32'"]
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tracing = ["opentelemetry-api>=1.30,<2", "opentelemetry-sdk>=1.30,<2", "opentelemetry-proto>=1.30,<2"]
+google-calendar = ["google-auth-oauthlib>=1.2,<2", "cryptography>=43,<47"]
 tui = ["textual==7.5.0", "psycopg[binary]>=3.2,<4"]
 telegram = ["aiogram==3.34.0", "psycopg[binary]>=3.2,<4"]
 

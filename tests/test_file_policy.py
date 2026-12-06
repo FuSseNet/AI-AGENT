@@ -71,7 +71,7 @@ class CandidatePolicyTests(unittest.TestCase):
             "credentials.json", "credentials.prod.json", "my-credentials.xml", "secrets.yaml",
             "passwords.txt", "access_token.txt", "api-key.properties", "private_key.json",
             "service-account.json", "serviceAccount.json", "token", "credentials", "secrets.yml.backup",
-            "keys.properties", "apiKeys.json",
+            "keys.properties", "apiKeys.json", "google-calendar.client.json", "google-calendar.client.json.bak",
         )
         for name in names:
             with self.subTest(name=name):

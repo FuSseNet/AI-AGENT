@@ -96,6 +96,7 @@ class JournaledTools:
             any(result.get(flag) is True for flag in ("timed_out", "canceled", "output_limited"))
             or result.get("error") == "mcp_failed"
             or result.get("error") == "memory_write_unknown"
+            or result.get("error") == "calendar_write_unknown"
             or name in {"write_file", "patch_file"} and result.get("error") in {
                 "container_operation_failed", "invalid_container_response"}))
         try:
@@ -270,6 +271,22 @@ class TaskExecutor:
                     mcp_path = cfg.root / mcp_path
                 available.append(load_mcp_tools(mcp_path))
             tools = ToolRegistry(*available)
+
+        if kind in {"chat", "sandbox"}:
+            from .tool_registry import ToolRegistry
+            from .web_search import WEB_SEARCH_PROMPT, load_web_search_tools
+            web_tools = load_web_search_tools(cfg.values, budget=gateway.budget)
+            if web_tools is not None:
+                tools = ToolRegistry(tools, web_tools)
+                prompt += "\n" + WEB_SEARCH_PROMPT
+
+        if kind == "chat":
+            from .calendar_tools import CALENDAR_PROMPT, load_calendar_tools
+            calendar_tools = load_calendar_tools(cfg.root, cfg.values, self.store, task.owner_id,
+                task_id=task.id, run_id=task.run_id, budget=gateway.budget)
+            if calendar_tools is not None:
+                tools = ToolRegistry(tools, calendar_tools)
+                prompt += "\n" + CALENDAR_PROMPT
 
         context = ContextManager(gateway, context_tokens=cfg.number("CONTEXT_TOKENS", 8192, 1_000_000),
                                  reply_tokens=gateway.max_tokens)

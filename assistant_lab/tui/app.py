@@ -27,6 +27,7 @@ from textual.widgets import Static
 from .telegram_panel import TelegramControl, TelegramPanel
 from .reminder_panel import ReminderPanel
 from .reminder_list import ReminderList
+from .google_calendar_panel import GoogleCalendarControl, GoogleCalendarPanel
 
 
 class ChatApp(App):
@@ -41,6 +42,7 @@ class ChatApp(App):
         self.mock = mock
         self.project = validate_project_roots([project])[0] if project is not None else None
         self.telegram = TelegramControl(env_file, owner)
+        self.google_calendar = GoogleCalendarControl(service.store, owner, env_file)
         self.skill_source = SkillSource(SkillRegistry())
         self.sidebar = Sidebar(self.project)
         self.chat = ChatPane(self.skill_source)
@@ -183,6 +185,8 @@ class ChatApp(App):
         yield SystemCommand("Новый чат", "Создать разговор", self.action_new_chat)
         yield SystemCommand("К списку чатов", "Выбрать разговор", self.action_chats)
         yield SystemCommand("Telegram: подключить бота", "Запуск, ссылка привязки, состояние и остановка", self.action_telegram)
+        yield SystemCommand("Google Calendar", "Подключение календаря через браузер на этом компьютере",
+                            self.action_google_calendar)
         if self.current:
             if self.workspace_id:
                 yield SystemCommand("Изменения снимка", "Посмотреть diff и применить изменения",
@@ -224,6 +228,10 @@ class ChatApp(App):
     def action_telegram(self):
         if not isinstance(self.screen, TelegramPanel):
             self.push_screen(TelegramPanel(self.telegram, self.owner, self.current))
+
+    def action_google_calendar(self):
+        if not isinstance(self.screen, GoogleCalendarPanel):
+            self.push_screen(GoogleCalendarPanel(self.google_calendar))
 
     def action_attach_file(self):
         if not self.workspace_id:

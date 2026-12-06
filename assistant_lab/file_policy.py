@@ -136,6 +136,10 @@ def ignored_directory(name: str) -> bool:
 
 def _credential_file(name: str) -> bool:
     lowered = name.casefold()
+    # Exclude our Desktop OAuth client when this repository itself is selected
+    # for review/sandbox. Its filename lacks generic words such as secret.
+    if lowered == "google-calendar.client.json" or lowered.startswith("google-calendar.client.json."):
+        return True
     if _environment_name(name):
         return True
     # Копия ключа с дополнительным суффиксом (.pem.bak) тоже не кандидат.

@@ -36,6 +36,7 @@ class SnapshotTests(unittest.TestCase):
         self.write("package-lock.json", b'{"lockfileVersion":3}')
         self.write(".github/workflows/check.yml")
         for name in (".env", ".env.example", ".env.local", "secret.pem.bak", "credentials.json",
+                     "deploy/google-calendar.client.json", "deploy/google-calendar.key",
                      "keys/private.bin", ".git/config", "node_modules/lib/index.js", "build/output.bin",
                      "__pycache__/hello.pyc"):
             self.write(name)
