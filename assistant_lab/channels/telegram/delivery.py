@@ -5,6 +5,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
+from .reports import deliver_report
+
 
 def chunks(text, size=3500):
     # UTF-16 units are a conservative bound for Telegram, including emoji.
@@ -169,4 +171,9 @@ async def pump(store, bot, owner):
         except Exception:
             logging.warning("Telegram: доставка временно недоступна")
             worked = False
-        await asyncio.sleep(0 if worked else 1)
+        try:
+            reported = await deliver_report(store, bot, owner)
+        except Exception:
+            logging.warning("Telegram: доставка сводок временно недоступна")
+            reported = False
+        await asyncio.sleep(0 if worked or reported else 1)

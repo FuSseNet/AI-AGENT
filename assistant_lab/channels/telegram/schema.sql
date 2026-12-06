@@ -16,6 +16,29 @@ CREATE TABLE IF NOT EXISTS assistant_lab.tg_delivery (
     state text NOT NULL DEFAULT 'pending', available_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS tg_pending ON assistant_lab.tg_delivery(owner_id,id) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS assistant_lab.tg_report_channels (
+    owner_id text PRIMARY KEY REFERENCES assistant_lab.tg_owner(owner_id) ON DELETE CASCADE,
+    next_check_at timestamptz NOT NULL DEFAULT now(),
+    thread_id bigint,
+    topic_state text NOT NULL DEFAULT 'pending'
+        CHECK(topic_state IN ('pending','creating','ready','failed','unknown')),
+    CHECK((topic_state='ready')=(thread_id IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS assistant_lab.tg_reported_attempts (
+    owner_id text NOT NULL REFERENCES assistant_lab.tg_report_channels(owner_id) ON DELETE CASCADE,
+    run_id text NOT NULL,
+    PRIMARY KEY(owner_id,run_id)
+);
+CREATE TABLE IF NOT EXISTS assistant_lab.tg_report_deliveries (
+    id bigserial PRIMARY KEY,
+    owner_id text NOT NULL REFERENCES assistant_lab.tg_report_channels(owner_id) ON DELETE CASCADE,
+    body text NOT NULL,
+    state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sending','sent','failed','unknown')),
+    available_at timestamptz NOT NULL DEFAULT now(),
+    message_id bigint
+);
+CREATE INDEX IF NOT EXISTS tg_report_pending ON assistant_lab.tg_report_deliveries(owner_id,id)
+    WHERE state IN ('pending','sending');
 CREATE TABLE IF NOT EXISTS assistant_lab.tg_cards (
     task_id uuid PRIMARY KEY REFERENCES assistant_lab.tasks(id), message_id bigint NOT NULL
 );

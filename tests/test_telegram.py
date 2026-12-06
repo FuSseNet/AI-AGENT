@@ -1,4 +1,5 @@
 """Telegram channel contract and disposable PostgreSQL round trip without LLM."""
+import asyncio
 import importlib.util
 import os
 from pathlib import Path
@@ -29,6 +30,167 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
                 ok = await client.post("/telegram/webhook", headers=headers, json={"update_id": 1})
                 self.assertEqual(ok.status, 200)
                 handler.assert_called_once_with(store, "owner", 2, {"update_id": 1}, False)
+
+    async def test_long_report_uses_one_document_in_the_topic(self):
+        from assistant_lab.channels.telegram.reports import _send
+
+        bot = AsyncMock()
+        body = "🐘" * 2049
+        await _send(bot, 12, 42, body)
+        bot.send_message.assert_not_called()
+        bot.send_document.assert_awaited_once()
+        chat, document = bot.send_document.call_args.args
+        self.assertEqual((chat, document.filename, document.data.decode("utf-8")), (12, "idle-summary.txt", body))
+        self.assertEqual(bot.send_document.call_args.kwargs["message_thread_id"], 42)
+
+
+@unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")
+class TelegramReports(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.url = os.environ["ASSISTANT_TEST_DATABASE_URL"]
+        self.store = PostgresStore(self.url)
+        self.store.initialize_schema()
+        self.owner = f"tg-reports-{uuid4()}"
+        self.other_owner = f"other-{self.owner}"
+        with self.store.connection() as conn:
+            conn.execute(Path("assistant_lab/channels/telegram/schema.sql").read_text(encoding="utf-8"))
+            conn.execute("INSERT INTO assistant_lab.tg_owner(owner_id,bot_id) VALUES(%s,%s)",
+                         (self.owner, uuid4().int % 2**50))
+        self.addCleanup(self.clean)
+        self.bot = AsyncMock()
+        self.bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=42)
+        self.bot.send_message.return_value = SimpleNamespace(message_id=51)
+
+    def query(self, sql, *params):
+        with self.store.connection() as conn:
+            cursor = conn.execute(sql, params)
+            return cursor.fetchall() if cursor.description else None
+
+    def link(self):
+        self.query("UPDATE assistant_lab.tg_owner SET user_id=12 WHERE owner_id=%s", self.owner)
+
+    def clean(self):
+        self.query("DELETE FROM assistant_lab.tg_owner WHERE owner_id=%s", self.owner)
+        self.query("DELETE FROM assistant_lab.idle_tasks WHERE owner_id IN (%s,%s)", self.owner, self.other_owner)
+
+    def complete(self, profile, target, *, owner=None):
+        with self.store.idle_project(owner or self.owner, profile) as state:
+            attempt = state.start(target, f"Goal for {target}", [], "base", "profile", uuid4().hex)
+            state.save(attempt, status="completed", artifacts={"report": f"{profile}/{target}/report.md"})
+        return attempt.run_id
+
+    def check_due(self):
+        self.query("UPDATE assistant_lab.tg_report_channels SET next_check_at=now() WHERE owner_id=%s", self.owner)
+
+    def retry_due(self):
+        self.query("UPDATE assistant_lab.tg_report_deliveries SET available_at=now() WHERE owner_id=%s", self.owner)
+
+    def deliveries(self):
+        return self.query("SELECT state,message_id FROM assistant_lab.tg_report_deliveries WHERE owner_id=%s ORDER BY id",
+                          self.owner)
+
+    async def run_delivery(self):
+        from assistant_lab.channels.telegram.reports import deliver_report
+
+        return await deliver_report(PostgresStore(self.url), self.bot, self.owner)
+
+    async def test_empty_selection_profiles_restart_and_one_topic(self):
+        self.complete("private", "excluded", owner=self.other_owner)
+        self.assertFalse(await self.run_delivery())
+        self.link()
+        self.assertFalse(await self.run_delivery())
+        self.bot.create_forum_topic.assert_not_called()
+        self.bot.send_message.assert_not_called()
+        self.assertEqual(self.deliveries(), [])
+        timing, = self.query("""
+            SELECT extract(epoch FROM next_check_at-clock_timestamp()) AS seconds
+            FROM assistant_lab.tg_report_channels WHERE owner_id=%s
+            """, self.owner)
+        self.assertGreater(timing["seconds"], 590)
+        self.assertLessEqual(timing["seconds"], 600)
+
+        first = self.complete("profile-a", "upcoming")
+        second = self.complete("profile-b", "overdue")
+        self.assertFalse(await self.run_delivery())
+        self.check_due()
+
+        async def create_topic(*args):
+            self.assertFalse(await self.run_delivery())
+            return SimpleNamespace(message_thread_id=42)
+
+        self.bot.create_forum_topic.side_effect = create_topic
+        self.assertTrue(await self.run_delivery())
+        self.assertTrue(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        first_body = self.bot.send_message.call_args.args[1]
+        for expected in (first, second, "profile-a", "profile-b", "Завершено задач: 2."):
+            self.assertIn(expected, first_body)
+        self.assertNotIn("excluded", first_body)
+        self.check_due()
+        self.assertFalse(await self.run_delivery())
+
+        third = self.complete("profile-a", "upcoming")
+        self.check_due()
+        self.assertTrue(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        next_body = self.bot.send_message.call_args.args[1]
+        self.assertIn(third, next_body)
+        self.assertNotIn(first, next_body)
+        self.assertNotIn(second, next_body)
+        self.bot.create_forum_topic.assert_awaited_once_with(12, "Отчёты")
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertTrue(all(call.kwargs["message_thread_id"] == 42 for call in self.bot.send_message.await_args_list))
+        self.assertEqual(self.deliveries(), [{"state": "sent", "message_id": 51}] * 2)
+
+    async def test_definitive_temporary_failures_retry_same_report(self):
+        from aiohttp import ClientConnectorError
+        from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+        from aiogram.methods import CreateForumTopic, SendMessage
+
+        async def connection_refused(*args, **kwargs):
+            try:
+                raise ClientConnectorError(None, ConnectionRefusedError())
+            except ClientConnectorError:
+                raise TelegramNetworkError(SendMessage(chat_id=12, text="test"), "connection refused") from None
+
+        self.link()
+        self.complete("profile-a", "upcoming")
+        self.bot.create_forum_topic.side_effect = [
+            TelegramRetryAfter(CreateForumTopic(chat_id=12, name="Отчёты"), "wait", 60),
+            SimpleNamespace(message_thread_id=42),
+        ]
+        self.bot.send_message.side_effect = connection_refused
+        self.assertFalse(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        self.bot.create_forum_topic.assert_awaited_once()
+        self.retry_due()
+        self.assertTrue(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        self.assertEqual(self.deliveries(), [{"state": "pending", "message_id": None}])
+        self.bot.send_message.assert_awaited_once()
+        failed_call = self.bot.send_message.await_args
+        self.bot.send_message.side_effect = None
+        self.retry_due()
+        self.assertTrue(await self.run_delivery())
+        self.assertFalse(await self.run_delivery())
+        self.assertEqual(failed_call, self.bot.send_message.await_args)
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertEqual(self.deliveries(), [{"state": "sent", "message_id": 51}])
+
+    async def test_restart_after_interrupted_send_does_not_repeat_unknown_post(self):
+        self.link()
+        self.complete("profile-a", "upcoming")
+        self.assertTrue(await self.run_delivery())
+        self.bot.send_message.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.run_delivery()
+        self.assertEqual(self.deliveries(), [{"state": "sending", "message_id": None}])
+        self.check_due()
+        self.assertFalse(await self.run_delivery())
+        self.assertEqual(self.deliveries(), [{"state": "unknown", "message_id": None}])
+        self.bot.send_message.assert_awaited_once()
+        self.bot.create_forum_topic.assert_awaited_once()
 
 
 @unittest.skipUnless(HAS_CLIENT and os.environ.get("ASSISTANT_TEST_DATABASE_URL"), "Needs telegram extra and disposable PostgreSQL")
